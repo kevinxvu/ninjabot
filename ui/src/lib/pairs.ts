@@ -1,5 +1,17 @@
 export const QUOTE_ASSETS = ['USDT', 'USDC', 'FDUSD', 'BUSD', 'BTC', 'ETH', 'BNB', 'TRY', 'EUR', 'BRL'];
 
+const DOLLAR_ASSETS = ['USDT', 'USDC', 'FDUSD', 'BUSD', 'TUSD', 'USDP', 'DAI', 'USD1'];
+const CRYPTO_QUOTES = ['BTC', 'ETH', 'BNB', 'SOL'];
+
+export function isDollarAsset(asset: string) {
+  return DOLLAR_ASSETS.includes(asset);
+}
+
+/** Decimals for amounts in a quote asset: 0.0012 BTC must not read as 0.00. */
+export function quoteDecimals(quote: string) {
+  return CRYPTO_QUOTES.includes(quote) ? 6 : 2;
+}
+
 /** Best-effort split of a Binance symbol into base/quote when the API has no info. */
 export function splitPair(pair: string) {
   const quote = QUOTE_ASSETS.find((asset) => pair.endsWith(asset) && pair !== asset) ?? 'USDT';

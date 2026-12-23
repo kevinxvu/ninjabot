@@ -403,6 +403,18 @@ func TestPaperWallet_MaxDrawndown(t *testing.T) {
 			start:  time.Date(2019, time.January, 5, 0, 0, 0, 0, time.UTC),
 			end:    time.Date(2019, time.January, 8, 0, 0, 0, 0, time.UTC),
 		},
+		{
+			name: "largest percentage, not largest amount",
+			values: []AssetValue{
+				{Time: time.Date(2019, time.January, 1, 0, 0, 0, 0, time.UTC), Value: 100},
+				{Time: time.Date(2019, time.January, 2, 0, 0, 0, 0, time.UTC), Value: 50},
+				{Time: time.Date(2019, time.January, 3, 0, 0, 0, 0, time.UTC), Value: 1000},
+				{Time: time.Date(2019, time.January, 4, 0, 0, 0, 0, time.UTC), Value: 900},
+			},
+			result: -0.5,
+			start:  time.Date(2019, time.January, 1, 0, 0, 0, 0, time.UTC),
+			end:    time.Date(2019, time.January, 2, 0, 0, 0, 0, time.UTC),
+		},
 	}
 
 	for _, tc := range tt {
@@ -611,4 +623,45 @@ func TestUpdateAveragePrice(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestPaperWallet_OCOCandleReachesBothLegs(t *testing.T) {
+	const pair = "BTCUSDT"
+	tt := []struct {
+		name            string
+		open, high, low float64
+		wantType        model.OrderType
+		wantQuote       float64
+	}{
+		{"both levels: assume the stop", 100, 111, 94, model.OrderTypeStopLoss, 95},
+		{"opens above the take profit", 112, 113, 94, model.OrderTypeLimitMaker, 110},
+		{"only the take profit", 100, 111, 96, model.OrderTypeLimitMaker, 110},
+		{"only the stop", 100, 109, 94, model.OrderTypeStopLoss, 95},
+	}
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("USDT", 100))
+			wallet.OnCandle(model.Candle{Pair: pair, Close: 100})
+			_, err := wallet.CreateOrderMarket(model.SideTypeBuy, pair, 1)
+			require.NoError(t, err)
+			legs, err := wallet.CreateOrderOCO(model.SideTypeSell, pair, 1, 110, 95, 95)
+			require.NoError(t, err)
+
+			wallet.OnCandle(model.Candle{Pair: pair, Open: tc.open, High: tc.high, Low: tc.low, Close: 100})
+
+			for _, leg := range legs {
+				order, err := wallet.Order(pair, leg.ExchangeID)
+				require.NoError(t, err)
+				want := model.OrderStatusTypeCanceled
+				if order.Type == tc.wantType {
+					want = model.OrderStatusTypeFilled
+				}
+				require.Equal(t, want, order.Status, order.Type)
+			}
+			asset, quote, err := wallet.Position(pair)
+			require.NoError(t, err)
+			require.Zero(t, asset)
+			require.Equal(t, tc.wantQuote, quote)
+		})
+	}
 }

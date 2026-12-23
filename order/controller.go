@@ -216,44 +216,76 @@ type Position struct {
 	CreatedAt time.Time
 }
 
-func (p *Position) Update(order *model.Order) (result *Result, finished bool) {
-	price := order.Price
+// quantityTolerance is the relative difference under which two quantities are
+// equal: fees and partial fills leave floating point dust.
+const quantityTolerance = 1e-9
+
+func sameQuantity(a, b float64) bool {
+	return math.Abs(a-b) <= quantityTolerance*math.Max(a, b)
+}
+
+// netFill returns the price and quantity of a filled order after its fee: a buy
+// costs more per unit received, a sell brings in less.
+func netFill(order *model.Order) (price, quantity float64) {
+	price = order.Price
 	if order.Type == model.OrderTypeStopLoss || order.Type == model.OrderTypeStopLossLimit {
 		price = *order.Stop
 	}
-
-	if p.Side == order.Side {
-		p.AvgPrice = (p.AvgPrice*p.Quantity + price*order.Quantity) / (p.Quantity + order.Quantity)
-		p.Quantity += order.Quantity
-	} else {
-		if p.Quantity == order.Quantity {
-			finished = true
-		} else if p.Quantity > order.Quantity {
-			p.Quantity -= order.Quantity
-		} else {
-			p.Quantity = order.Quantity - p.Quantity
-			p.Side = order.Side
-			p.CreatedAt = order.CreatedAt
-			p.AvgPrice = price
-		}
-
-		quantity := math.Min(p.Quantity, order.Quantity)
-		order.Profit = (price - p.AvgPrice) / p.AvgPrice
-		order.ProfitValue = (price - p.AvgPrice) * quantity
-
-		result = &Result{
-			CreatedAt:     order.CreatedAt,
-			Pair:          order.Pair,
-			Duration:      order.CreatedAt.Sub(p.CreatedAt),
-			ProfitPercent: order.Profit,
-			ProfitValue:   order.ProfitValue,
-			Side:          p.Side,
-		}
-
-		return result, finished
+	quantity = order.NetQuantity()
+	if order.Fee == 0 {
+		return price, quantity
 	}
 
-	return nil, false
+	value := price * order.Quantity
+	switch {
+	case order.Side == model.SideTypeSell:
+		value -= order.Fee
+	case !order.FeeInBase:
+		value += order.Fee
+	}
+	return value / quantity, quantity
+}
+
+// Update applies a filled order to the position. An order on the opposite side
+// realizes a profit, net of fees, on the quantity it closes; finished reports
+// that nothing is left. Any excess opens a position on the order's side.
+func (p *Position) Update(order *model.Order) (result *Result, finished bool) {
+	price, quantity := netFill(order)
+
+	if p.Side == order.Side {
+		p.AvgPrice = (p.AvgPrice*p.Quantity + price*quantity) / (p.Quantity + quantity)
+		p.Quantity += quantity
+		return nil, false
+	}
+
+	gain := price - p.AvgPrice
+	if p.Side == model.SideTypeSell {
+		gain = -gain // a short profits when the price falls
+	}
+	order.Profit = gain / p.AvgPrice
+	order.ProfitValue = gain * math.Min(p.Quantity, quantity)
+
+	result = &Result{
+		CreatedAt:     order.CreatedAt,
+		Pair:          order.Pair,
+		Duration:      order.CreatedAt.Sub(p.CreatedAt),
+		ProfitPercent: order.Profit,
+		ProfitValue:   order.ProfitValue,
+		Side:          p.Side,
+	}
+
+	switch {
+	case sameQuantity(p.Quantity, quantity):
+		finished = true
+	case p.Quantity > quantity:
+		p.Quantity -= quantity
+	default:
+		p.Quantity = quantity - p.Quantity
+		p.Side = order.Side
+		p.CreatedAt = order.CreatedAt
+		p.AvgPrice = price
+	}
+	return result, finished
 }
 
 type Controller struct {
@@ -301,9 +333,10 @@ func (c *Controller) OnCandle(candle model.Candle) {
 func (c *Controller) applyToPosition(o *model.Order) *Result {
 	position, ok := c.position[o.Pair]
 	if !ok {
+		price, quantity := netFill(o)
 		c.position[o.Pair] = &Position{
-			AvgPrice:  o.Price,
-			Quantity:  o.Quantity,
+			AvgPrice:  price,
+			Quantity:  quantity,
 			CreatedAt: o.CreatedAt,
 			Side:      o.Side,
 		}
@@ -544,7 +577,7 @@ func (c *Controller) CreateOrderOCO(side model.SideType, pair string, size, pric
 			c.notifyError(err)
 			return nil, err
 		}
-		go c.orderFeed.Publish(orders[i], true)
+		c.orderFeed.Publish(orders[i], true)
 	}
 
 	return orders, nil
@@ -566,7 +599,7 @@ func (c *Controller) CreateOrderLimit(side model.SideType, pair string, size, li
 		c.notifyError(err)
 		return model.Order{}, err
 	}
-	go c.orderFeed.Publish(order, true)
+	c.orderFeed.Publish(order, true)
 	log.Infof("[ORDER CREATED] %s", order)
 	return order, nil
 }
@@ -590,7 +623,7 @@ func (c *Controller) CreateOrderMarketQuote(side model.SideType, pair string, am
 
 	// calculate profit
 	c.processTrade(&order)
-	go c.orderFeed.Publish(order, true)
+	c.orderFeed.Publish(order, true)
 	log.Infof("[ORDER CREATED] %s", order)
 	return order, err
 }
@@ -614,7 +647,7 @@ func (c *Controller) CreateOrderMarket(side model.SideType, pair string, size fl
 
 	// calculate profit
 	c.processTrade(&order)
-	go c.orderFeed.Publish(order, true)
+	c.orderFeed.Publish(order, true)
 	log.Infof("[ORDER CREATED] %s", order)
 	return order, err
 }
@@ -635,7 +668,7 @@ func (c *Controller) CreateOrderStop(pair string, size float64, limit float64) (
 		c.notifyError(err)
 		return model.Order{}, err
 	}
-	go c.orderFeed.Publish(order, true)
+	c.orderFeed.Publish(order, true)
 	log.Infof("[ORDER CREATED] %s", order)
 	return order, nil
 }

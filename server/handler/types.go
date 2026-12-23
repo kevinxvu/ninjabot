@@ -8,13 +8,15 @@ type backtestRequest struct {
 	Timeframe      string  `json:"timeframe"`
 	Days           int     `json:"days"`
 	InitialCapital float64 `json:"initial_capital"`
-	Strategy       string  `json:"strategy"`
-	FastPeriod     int     `json:"fast_period"`
-	SlowPeriod     int     `json:"slow_period"`
-	DCAInterval    int     `json:"dca_interval"`
-	DCABuyAmount   float64 `json:"dca_buy_amount"`
-	FibPivot       int     `json:"fib_pivot"`
-	FibLevel       float64 `json:"fib_level"`
+	// FeePct is the trading fee per order in percent; nil means defaultFeePct.
+	FeePct       *float64 `json:"fee_pct"`
+	Strategy     string   `json:"strategy"`
+	FastPeriod   int      `json:"fast_period"`
+	SlowPeriod   int      `json:"slow_period"`
+	DCAInterval  int      `json:"dca_interval"`
+	DCABuyAmount float64  `json:"dca_buy_amount"`
+	FibPivot     int      `json:"fib_pivot"`
+	FibLevel     float64  `json:"fib_level"`
 }
 
 type backtestResponse struct {
@@ -35,6 +37,7 @@ type summaryStat struct {
 	TotalLosses     int            `json:"total_losses"`
 	TotalProfit     float64        `json:"total_profit"`
 	TotalVolume     float64        `json:"total_volume"`
+	TotalFees       float64        `json:"total_fees"`
 	WinRate         float64        `json:"win_rate"`
 	AvgPayoff       float64        `json:"avg_payoff"`
 	AvgProfitFactor float64        `json:"avg_profit_factor"`
@@ -76,6 +79,8 @@ type returnBucket struct {
 	Pct   float64 `json:"pct"`
 }
 
+// assetBalance is an asset valued in USDT, or in the quote asset of the pairs
+// for backtest summaries.
 type assetBalance struct {
 	Asset     string  `json:"asset"`
 	ValueUSDT float64 `json:"value_usdt"`

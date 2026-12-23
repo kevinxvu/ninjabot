@@ -23,6 +23,8 @@ interface StrategyFieldsProps<T extends StrategyValues> {
   values: T;
   onChange: (patch: Partial<StrategyValues>) => void;
   strategies?: StrategyDefinition[];
+  /** Quote asset the amounts are in. */
+  quote?: string;
 }
 
 /** "Strategy Engine" form section: algorithm picker + its parameters. */
@@ -30,6 +32,7 @@ export function StrategyFields<T extends StrategyValues>({
   values,
   onChange,
   strategies = STRATEGIES,
+  quote = 'USDT',
 }: StrategyFieldsProps<T>) {
   const strategy = getStrategy(values.strategy);
   const numberChange = (key: keyof StrategyValues) => (event: ChangeEvent<HTMLInputElement>) =>
@@ -114,12 +117,13 @@ export function StrategyFields<T extends StrategyValues>({
               />
             </FormField>
             <FormField
-              label="Buy Amount (USDT)"
+              label={`Buy Amount (${quote})`}
               htmlFor="dca_buy_amount"
-              hint="USDT amount invested on each scheduled DCA buy."
+              hint={`${quote} amount invested on each scheduled DCA buy.`}
             >
               <MoneyInput
                 id="dca_buy_amount"
+                currency={quote}
                 min={10}
                 step={10}
                 required

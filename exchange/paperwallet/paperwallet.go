@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ type PaperWallet struct {
 	counter       int64
 	takerFee      float64
 	makerFee      float64
+	feesPaid      float64 // in the quote asset of each order
 	initialValue  float64
 	feeder        service.Feeder
 	orders        []model.Order
@@ -74,6 +76,9 @@ func WithPaperAsset(pair string, amount float64) PaperWalletOption {
 	}
 }
 
+// WithPaperFee charges a fee ratio (0.001 = 0.1%) on every fill: maker for
+// limit orders, taker for market and stop orders. Like on Binance spot, buys pay
+// it from the asset they receive and sells from the quote.
 func WithPaperFee(maker, taker float64) PaperWalletOption {
 	return func(wallet *PaperWallet) {
 		wallet.makerFee = maker
@@ -137,7 +142,35 @@ func (p *PaperWallet) ID() int64 {
 	return p.counter
 }
 
+// FeesPaid returns the total trading fees, valued in the quote asset.
+func (p *PaperWallet) FeesPaid() float64 {
+	p.Lock()
+	defer p.Unlock()
+	return p.feesPaid
+}
+
+// chargeFee records the fee of a filled order and takes it from the wallet.
+// inBase selects the asset that pays a buy fee: a buy that covers a short
+// receives nothing to pay with, so it uses the quote.
+func (p *PaperWallet) chargeFee(order *model.Order, price, rate float64, inBase bool) {
+	if rate <= 0 {
+		return
+	}
+	asset, quote := xch.SplitAssetQuote(order.Pair)
+	order.Fee = order.Quantity * price * rate
+	order.FeeInBase = inBase && order.Side == model.SideTypeBuy
+	p.feesPaid += order.Fee
+	if order.FeeInBase {
+		p.assets[asset].Free -= order.Quantity - order.NetQuantity()
+		return
+	}
+	p.assets[quote].Free -= order.Fee
+}
+
 func (p *PaperWallet) Pairs() []string {
+	p.Lock()
+	defer p.Unlock()
+
 	pairs := make([]string, 0)
 	for pair := range p.assets {
 		pairs = append(pairs, pair)
@@ -149,67 +182,62 @@ func (p *PaperWallet) LastQuote(ctx context.Context, pair string) (float64, erro
 	return p.feeder.LastQuote(ctx, pair)
 }
 
+// AssetValues returns a copy of the asset's value history, safe to read while
+// the wallet keeps processing candles.
 func (p *PaperWallet) AssetValues(pair string) []AssetValue {
-	return p.assetValues[pair]
+	p.Lock()
+	defer p.Unlock()
+	return slices.Clone(p.assetValues[pair])
 }
 
+// EquityValues returns a copy of the equity history, safe to read while the
+// wallet keeps processing candles.
 func (p *PaperWallet) EquityValues() []AssetValue {
-	return p.equityValues
+	p.Lock()
+	defer p.Unlock()
+	return slices.Clone(p.equityValues)
 }
 
 func (p *PaperWallet) AvgLongPrice(pair string) float64 {
+	p.Lock()
+	defer p.Unlock()
 	if val, ok := p.avgLongPrice[pair]; ok {
 		return val
 	}
 	return 0.0
 }
 
-// MaxDrawdown returns the largest equity drop as a non-positive ratio
+// MaxDrawdown returns the largest relative drop from an equity peak as a ratio
 // (-0.25 = -25%) with its start and end time. It returns 0 and zero times
 // when the equity never dropped.
 func (p *PaperWallet) MaxDrawdown() (float64, time.Time, time.Time) {
-	if len(p.equityValues) < 2 {
-		return 0, time.Time{}, time.Time{}
-	}
+	p.Lock()
+	defer p.Unlock()
+	return p.maxDrawdown()
+}
 
-	// The first iteration always resets the local window (localMin > 0).
-	localMin := math.MaxFloat64
-	var localMinBase float64
-	var localMinStart, localMinEnd time.Time
-
-	// Only drops (negative accumulated changes) can become the result.
-	globalMin := 0.0
-	var globalMinBase float64
-	var globalMinStart, globalMinEnd time.Time
-
-	for i := 1; i < len(p.equityValues); i++ {
-		diff := p.equityValues[i].Value - p.equityValues[i-1].Value
-
-		if localMin > 0 {
-			localMin = diff
-			localMinBase = p.equityValues[i-1].Value
-			localMinStart = p.equityValues[i-1].Time
-			localMinEnd = p.equityValues[i].Time
-		} else {
-			localMin += diff
-			localMinEnd = p.equityValues[i].Time
+// maxDrawdown is MaxDrawdown for callers that already hold the lock.
+func (p *PaperWallet) maxDrawdown() (drawdown float64, start, end time.Time) {
+	var peak AssetValue
+	for _, point := range p.equityValues {
+		if point.Value > peak.Value {
+			peak = point
+			continue
 		}
-
-		if localMin < globalMin {
-			globalMin = localMin
-			globalMinBase = localMinBase
-			globalMinStart = localMinStart
-			globalMinEnd = localMinEnd
+		if peak.Value <= 0 {
+			continue
+		}
+		if drop := (point.Value - peak.Value) / peak.Value; drop < drawdown {
+			drawdown, start, end = drop, peak.Time, point.Time
 		}
 	}
-
-	if globalMin == 0 || globalMinBase <= 0 {
-		return 0, time.Time{}, time.Time{}
-	}
-	return globalMin / globalMinBase, globalMinStart, globalMinEnd
+	return drawdown, start, end
 }
 
 func (p *PaperWallet) Summary() {
+	p.Lock()
+	defer p.Unlock()
+
 	var (
 		total        float64
 		marketChange float64
@@ -245,13 +273,17 @@ func (p *PaperWallet) Summary() {
 	profit := total + baseCoinValue - p.initialValue
 	fmt.Printf("%.4f %s\n", baseCoinValue, p.baseCoin)
 	fmt.Println()
-	maxDrawDown, _, _ := p.MaxDrawdown()
+	maxDrawDown, _, _ := p.maxDrawdown()
 	fmt.Println("----- RETURNS -----")
 	fmt.Printf("START PORTFOLIO     = %.2f %s\n", p.initialValue, p.baseCoin)
 	fmt.Printf("FINAL PORTFOLIO     = %.2f %s\n", total+baseCoinValue, p.baseCoin)
 	fmt.Printf("GROSS PROFIT        =  %f %s (%.2f%%)\n", profit, p.baseCoin, profit/p.initialValue*100)
 	fmt.Printf("MARKET CHANGE (B&H) =  %.2f%%\n", avgMarketChange*100)
 	fmt.Println()
+	if p.feesPaid > 0 {
+		fmt.Printf("FEES PAID           = %.2f %s\n", p.feesPaid, p.baseCoin)
+		fmt.Println()
+	}
 	fmt.Println("------ RISK -------")
 	fmt.Printf("MAX DRAWDOWN = %.2f %%\n", maxDrawDown*100)
 	fmt.Println()
@@ -463,23 +495,30 @@ func (p *PaperWallet) OnCandle(candle model.Candle) {
 			completedIndices = append(completedIndices, i)
 
 			// update assets size
+			covering := p.assets[asset].Free < 0
 			p.updateAveragePrice(order.Side, order.Pair, order.Quantity, order.Price)
 			p.assets[asset].Free = p.assets[asset].Free + order.Quantity
 			p.assets[quote].Lock = p.assets[quote].Lock - order.Price*order.Quantity
+			p.chargeFee(&p.orders[i], order.Price, p.makerFee, !covering)
 		}
 
 		if order.Side == model.SideTypeSell {
 			var orderPrice float64
+			fee := p.makerFee
 			if (order.Type == model.OrderTypeLimit ||
 				order.Type == model.OrderTypeLimitMaker ||
 				order.Type == model.OrderTypeTakeProfit ||
 				order.Type == model.OrderTypeTakeProfitLimit) &&
 				candle.High >= order.Price {
+				if p.stopFillsFirst(order, candle) {
+					continue // the stop leg comes later in this loop
+				}
 				orderPrice = order.Price
 			} else if (order.Type == model.OrderTypeStopLossLimit ||
 				order.Type == model.OrderTypeStopLoss) &&
 				candle.Low <= *order.Stop {
 				orderPrice = *order.Stop
+				fee = p.takerFee
 			} else {
 				continue
 			}
@@ -511,6 +550,7 @@ func (p *PaperWallet) OnCandle(candle model.Candle) {
 			p.updateAveragePrice(order.Side, order.Pair, order.Quantity, orderPrice)
 			p.assets[asset].Lock = p.assets[asset].Lock - order.Quantity
 			p.assets[quote].Free = p.assets[quote].Free + order.Quantity*orderPrice
+			p.chargeFee(&p.orders[i], orderPrice, fee, false)
 		}
 	}
 
@@ -520,6 +560,23 @@ func (p *PaperWallet) OnCandle(candle model.Candle) {
 	}
 
 	p.updateEquityValues(candle)
+}
+
+// stopFillsFirst reports whether the stop leg of an OCO takes the candle that
+// also reached its take profit. A candle does not tell which level was touched
+// first, so the loss is assumed unless it already opened at the take profit.
+func (p *PaperWallet) stopFillsFirst(takeProfit model.Order, candle model.Candle) bool {
+	if takeProfit.GroupID == nil || candle.Open >= takeProfit.Price {
+		return false
+	}
+	for _, i := range p.pendingOrders[takeProfit.Pair] {
+		leg := p.orders[i]
+		if leg.GroupID != nil && *leg.GroupID == *takeProfit.GroupID && leg.Stop != nil &&
+			leg.Status == model.OrderStatusTypeNew {
+			return candle.Low <= *leg.Stop
+		}
+	}
+	return false
 }
 
 // removeCompletedOrders removes completed order indices from the pending map
@@ -598,6 +655,13 @@ func (p *PaperWallet) updateEquityValues(candle model.Candle) {
 }
 
 func (p *PaperWallet) Account() (model.Account, error) {
+	p.Lock()
+	defer p.Unlock()
+	return p.account(), nil
+}
+
+// account is Account for callers that already hold the lock.
+func (p *PaperWallet) account() model.Account {
 	balances := make([]model.Balance, 0)
 	for pair, info := range p.assets {
 		balances = append(balances, model.Balance{
@@ -609,7 +673,7 @@ func (p *PaperWallet) Account() (model.Account, error) {
 
 	return model.Account{
 		Balances: balances,
-	}, nil
+	}
 }
 
 func (p *PaperWallet) Position(pair string) (asset, quote float64, err error) {
@@ -617,11 +681,7 @@ func (p *PaperWallet) Position(pair string) (asset, quote float64, err error) {
 	defer p.Unlock()
 
 	assetTick, quoteTick := xch.SplitAssetQuote(pair)
-	acc, err := p.Account()
-	if err != nil {
-		return 0, 0, err
-	}
-
+	acc := p.account()
 	assetBalance, quoteBalance := acc.Balance(assetTick, quoteTick)
 
 	return assetBalance.Free + assetBalance.Lock, quoteBalance.Free + quoteBalance.Lock, nil
@@ -754,6 +814,8 @@ func (p *PaperWallet) createOrderMarket(side model.SideType, pair string, size f
 		return model.Order{}, xch.ErrInvalidQuantity
 	}
 
+	asset, _ := xch.SplitAssetQuote(pair)
+	covering := p.assets[asset] != nil && p.assets[asset].Free < 0
 	err := p.validateFunds(side, pair, size, p.lastCandle[pair].Close, true)
 	if err != nil {
 		return model.Order{}, err
@@ -776,6 +838,8 @@ func (p *PaperWallet) createOrderMarket(side model.SideType, pair string, size f
 		Price:      p.lastCandle[pair].Close,
 		Quantity:   size,
 	}
+
+	p.chargeFee(&order, order.Price, p.takerFee, !covering)
 
 	p.orders = append(p.orders, order)
 
@@ -827,6 +891,9 @@ func (p *PaperWallet) Cancel(order model.Order) error {
 }
 
 func (p *PaperWallet) Order(_ string, id int64) (model.Order, error) {
+	p.Lock()
+	defer p.Unlock()
+
 	for _, order := range p.orders {
 		if order.ExchangeID == id {
 			return order, nil

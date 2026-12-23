@@ -1,6 +1,6 @@
 import type { Annotations, Data, Layout, Shape } from 'plotly.js';
 import type { ChartCandle, ChartShape, Indicator, SessionEvent } from '@/api/types';
-import { formatNumber, formatPercent } from '@/lib/format';
+import { formatNumber, formatPercent, formatPrice } from '@/lib/format';
 import { formatClientDateTime, formatPlotlyLocalDate, toEpochMs } from '@/lib/time';
 import { CHART_COLORS, FONT_FAMILY, baseTimeLayout, compactLayout } from './theme';
 
@@ -48,7 +48,7 @@ function orderAnnotations(candles: ChartCandle[]) {
         hovertext: [
           formatClientDateTime(order.updated_at),
           `ID: ${order.id}`,
-          `Price: ${formatNumber(order.price, 2)}`,
+          `Price: ${formatPrice(order.price)}`,
           `Size: ${formatNumber(order.quantity, 4)}`,
           `Type: ${order.type}`,
           ...(order.profit ? [`Profit: ${formatPercent(order.profit)}`] : []),

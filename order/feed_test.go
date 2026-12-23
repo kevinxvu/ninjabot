@@ -25,3 +25,22 @@ func TestFeed_Subscribe(t *testing.T) {
 	feed.Publish(model.Order{Pair: pair}, false)
 	require.True(t, <-called)
 }
+
+func TestFeed_KeepsOrderAndDrainsOnClose(t *testing.T) {
+	const n = 1000
+	feed, pair := NewOrderFeed(), "blaus"
+	var got []int64
+	feed.Subscribe(pair, func(o model.Order) { got = append(got, o.ID) }, false)
+
+	// Publishing never waits for consumers, not even before Start.
+	for i := range int64(n) {
+		if i == n/2 {
+			feed.Start()
+		}
+		feed.Publish(model.Order{ID: i, Pair: pair}, false)
+	}
+	feed.Close()
+
+	require.Len(t, got, n)
+	require.IsIncreasing(t, got)
+}

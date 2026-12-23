@@ -73,7 +73,7 @@ func (e *OCOSell) OnCandle(df *model.Dataframe, broker service.Broker) {
 	buyAmount := math.Min(4000, quotePosition)
 	if buyAmount >= 10 && df.Metadata["stoch"].Crossover(df.Metadata["stoch_signal"]) {
 		size := buyAmount / closePrice
-		_, err := broker.CreateOrderMarket(model.SideTypeBuy, df.Pair, size)
+		buy, err := broker.CreateOrderMarket(model.SideTypeBuy, df.Pair, size)
 		if err != nil {
 			log.WithFields(map[string]interface{}{
 				"pair":  df.Pair,
@@ -87,7 +87,8 @@ func (e *OCOSell) OnCandle(df *model.Dataframe, broker service.Broker) {
 			return
 		}
 
-		_, err = broker.CreateOrderOCO(model.SideTypeSell, df.Pair, size, closePrice*1.1, closePrice*0.95, closePrice*0.95)
+		// Only what the buy left after its fee can be sold.
+		_, err = broker.CreateOrderOCO(model.SideTypeSell, df.Pair, buy.NetQuantity(), closePrice*1.1, closePrice*0.95, closePrice*0.95)
 		if err != nil {
 			log.WithFields(map[string]interface{}{
 				"pair":  df.Pair,

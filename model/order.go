@@ -43,6 +43,11 @@ type Order struct {
 	CreatedAt time.Time `db:"created_at" json:"created_at"`
 	UpdatedAt time.Time `db:"updated_at" json:"updated_at"`
 
+	// Fee is the trading fee valued in the quote asset. FeeInBase means it was
+	// taken from the bought asset, as Binance does on buys.
+	Fee       float64 `db:"fee" json:"fee"`
+	FeeInBase bool    `db:"fee_in_base" json:"fee_in_base"`
+
 	SessionID string `db:"session_id" json:"session_id" gorm:"index"`
 
 	// OCO Orders only
@@ -54,6 +59,15 @@ type Order struct {
 	Profit      float64 `json:"profit"`
 	ProfitValue float64 `json:"profit_value"`
 	Candle      Candle  `json:"-" gorm:"-"`
+}
+
+// NetQuantity returns the base asset quantity the order moved in the wallet: a
+// buy that pays its fee in the base asset receives less than Quantity.
+func (o Order) NetQuantity() float64 {
+	if !o.FeeInBase || o.Price == 0 {
+		return o.Quantity
+	}
+	return o.Quantity - o.Fee/o.Price
 }
 
 func (o Order) String() string {

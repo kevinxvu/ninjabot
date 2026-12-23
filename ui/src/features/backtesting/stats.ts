@@ -1,4 +1,5 @@
-import type { ChartData, Order, Timestamp } from '@/api/types';
+import type { ChartData, Order, TimeValue, Timestamp } from '@/api/types';
+import { toEpochMs } from '@/lib/time';
 
 export interface TradeRecord extends Order {
   /** Open time of the candle the order was filled in. */
@@ -20,6 +21,15 @@ export interface BacktestStats {
   maxDrawdown: number;
   sharpeRatio: number;
   trades: TradeRecord[];
+}
+
+const YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+
+/** Equity points per year, from their average spacing. Crypto trades all year round. */
+function periodsPerYear(equity: TimeValue[]) {
+  if (equity.length < 2) return 0;
+  const span = toEpochMs(equity[equity.length - 1].time) - toEpochMs(equity[0].time);
+  return span > 0 ? (YEAR_MS * (equity.length - 1)) / span : 0;
 }
 
 /** Per-pair statistics derived client-side from the chart candles and equity curve. */
@@ -70,7 +80,7 @@ export function calculateStats(data: ChartData | undefined): BacktestStats | nul
     finalEquity,
     totalReturn: initialEquity > 0 ? (finalEquity - initialEquity) / initialEquity : 0,
     maxDrawdown,
-    sharpeRatio: stdDev > 0 ? (avgReturn / stdDev) * Math.sqrt(252) : 0,
+    sharpeRatio: stdDev > 0 ? (avgReturn / stdDev) * Math.sqrt(periodsPerYear(equity)) : 0,
     trades,
   };
 }

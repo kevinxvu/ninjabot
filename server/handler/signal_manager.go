@@ -562,6 +562,10 @@ func (m *SignalManager) markFailed(session *model.Session) {
 }
 
 func (m *SignalManager) StartSession(ctx context.Context, req StartSignalRequest) (*model.Session, error) {
+	if m.exchange == nil {
+		return nil, errExchangeUnavailable
+	}
+
 	now := time.Now()
 	session := &model.Session{
 		ID:             uuid.New().String(),
@@ -604,6 +608,9 @@ func (m *SignalManager) ResumeSession(ctx context.Context, sessionID string) (*m
 	session, err := m.db.GetSessionByID(sessionID)
 	if err != nil {
 		return nil, err
+	}
+	if m.exchange == nil {
+		return nil, errExchangeUnavailable
 	}
 
 	botCtx, cancel, err := m.reserve(sessionID)
@@ -727,6 +734,9 @@ func (m *SignalManager) GetSessionChart(ctx context.Context, sessionID string) (
 	// every refresh (the UI refreshes on each closed candle).
 	if exists && instance.Chart != nil && len(instance.Chart.CandlesByPair(session.Pair)) > 0 {
 		return instance.Chart, session, nil
+	}
+	if m.exchange == nil {
+		return nil, nil, errExchangeUnavailable
 	}
 
 	currentStrategy := buildSessionStrategy(session)

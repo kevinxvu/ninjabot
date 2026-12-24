@@ -96,6 +96,11 @@ func NewBot(ctx context.Context, settings model.Settings, exch service.Exchange,
 
 	bot.orderController = order.NewController(ctx, exch, bot.storage, bot.orderFeed)
 
+	// WithNotifier may have run before the order controller existed.
+	if bot.notifier != nil {
+		WithNotifier(bot.notifier)(bot)
+	}
+
 	if settings.Telegram.Enabled {
 		bot.telegram, err = notification.NewTelegram(bot.orderController, settings)
 		if err != nil {
@@ -132,10 +137,14 @@ func WithLogLevel(level log.Level) Option {
 	}
 }
 
-// WithNotifier registers a notifier to the bot, currently only email and telegram are supported
+// WithNotifier registers a notifier to the bot, currently only email and telegram are supported.
+// It works both as a NewBot option and on an existing bot.
 func WithNotifier(notifier service.Notifier) Option {
 	return func(bot *NinjaBot) {
 		bot.notifier = notifier
+		if bot.orderController == nil {
+			return // NewBot applies it once the controller exists
+		}
 		bot.orderController.SetNotifier(notifier)
 		bot.SubscribeOrder(notifier)
 	}

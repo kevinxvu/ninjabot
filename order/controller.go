@@ -2,6 +2,7 @@ package order
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -158,8 +159,8 @@ func (s summary) String() string {
 		{"Win", strconv.Itoa(len(s.Win()))},
 		{"Loss", strconv.Itoa(len(s.Lose()))},
 		{"% Win", fmt.Sprintf("%.1f", s.WinPercentage())},
-		{"Payoff", fmt.Sprintf("%.1f", s.Payoff()*100)},
-		{"Pr.Fact", fmt.Sprintf("%.1f", s.Payoff()*100)},
+		{"Payoff", fmt.Sprintf("%.3f", s.Payoff())},
+		{"Pr.Fact", fmt.Sprintf("%.3f", s.ProfitFactor())},
 		{"Profit", fmt.Sprintf("%.4f %s", s.Profit(), quote)},
 		{"Volume", fmt.Sprintf("%.4f %s", s.Volume, quote)},
 	}
@@ -191,6 +192,9 @@ func (s summary) SaveReturns(filename string) error {
 	}
 	return nil
 }
+
+// ErrBotStopped is returned when an order is created after Controller.Stop.
+var ErrBotStopped = errors.New("bot is stopped")
 
 type Status string
 
@@ -225,12 +229,10 @@ func sameQuantity(a, b float64) bool {
 }
 
 // netFill returns the price and quantity of a filled order after its fee: a buy
-// costs more per unit received, a sell brings in less.
+// costs more per unit received, a sell brings in less. Price is the executed
+// price for stop orders too; exchanges do not always report their stop price.
 func netFill(order *model.Order) (price, quantity float64) {
 	price = order.Price
-	if order.Type == model.OrderTypeStopLoss || order.Type == model.OrderTypeStopLossLimit {
-		price = *order.Stop
-	}
 	quantity = order.NetQuantity()
 	if order.Fee == 0 {
 		return price, quantity
@@ -244,6 +246,15 @@ func netFill(order *model.Order) (price, quantity float64) {
 		value += order.Fee
 	}
 	return value / quantity, quantity
+}
+
+// filledAt returns when an order was executed: the last update for orders that
+// rested on the book, the creation for those filled at once.
+func filledAt(order *model.Order) time.Time {
+	if !order.UpdatedAt.IsZero() {
+		return order.UpdatedAt
+	}
+	return order.CreatedAt
 }
 
 // Update applies a filled order to the position. An order on the opposite side
@@ -265,10 +276,11 @@ func (p *Position) Update(order *model.Order) (result *Result, finished bool) {
 	order.Profit = gain / p.AvgPrice
 	order.ProfitValue = gain * math.Min(p.Quantity, quantity)
 
+	closedAt := filledAt(order)
 	result = &Result{
-		CreatedAt:     order.CreatedAt,
+		CreatedAt:     closedAt,
 		Pair:          order.Pair,
-		Duration:      order.CreatedAt.Sub(p.CreatedAt),
+		Duration:      closedAt.Sub(p.CreatedAt),
 		ProfitPercent: order.Profit,
 		ProfitValue:   order.ProfitValue,
 		Side:          p.Side,
@@ -282,7 +294,7 @@ func (p *Position) Update(order *model.Order) (result *Result, finished bool) {
 	default:
 		p.Quantity = quantity - p.Quantity
 		p.Side = order.Side
-		p.CreatedAt = order.CreatedAt
+		p.CreatedAt = closedAt
 		p.AvgPrice = price
 	}
 	return result, finished
@@ -290,6 +302,7 @@ func (p *Position) Update(order *model.Order) (result *Result, finished bool) {
 
 type Controller struct {
 	mtx            sync.RWMutex // Use RWMutex for better read concurrency
+	updateMtx      sync.Mutex   // serializes updateOrders, so a fill is never settled twice
 	ctx            context.Context
 	exchange       service.Exchange
 	storage        storage.Storage
@@ -337,7 +350,7 @@ func (c *Controller) applyToPosition(o *model.Order) *Result {
 		c.position[o.Pair] = &Position{
 			AvgPrice:  price,
 			Quantity:  quantity,
-			CreatedAt: o.CreatedAt,
+			CreatedAt: filledAt(o),
 			Side:      o.Side,
 		}
 		return nil
@@ -447,6 +460,9 @@ func (c *Controller) processTrade(order *model.Order) {
 }
 
 func (c *Controller) updateOrders() {
+	c.updateMtx.Lock()
+	defer c.updateMtx.Unlock()
+
 	// Fetch orders without holding lock
 	orders, err := c.storage.Orders(storage.WithStatusIn(
 		model.OrderStatusTypeNew,
@@ -457,6 +473,9 @@ func (c *Controller) updateOrders() {
 		c.notifyError(err)
 		return
 	}
+
+	// Fills of the same tick reach the position in creation order.
+	sort.Slice(orders, func(i, j int) bool { return orders[i].ID < orders[j].ID })
 
 	// For each pending order, check for updates (no lock needed for reads)
 	var updatedOrders []model.Order
@@ -501,35 +520,59 @@ func (c *Controller) UpdateOrders() {
 }
 
 func (c *Controller) Status() Status {
+	c.mtx.RLock()
+	defer c.mtx.RUnlock()
 	return c.status
 }
 
-func (c *Controller) Start() {
-	if c.status != StatusRunning {
-		c.status = StatusRunning
-		go func() {
-			ticker := time.NewTicker(c.tickerInterval)
-			for {
-				select {
-				case <-ticker.C:
-					c.updateOrders()
-				case <-c.finish:
-					ticker.Stop()
-					return
-				}
-			}
-		}()
-		log.Info("Bot started.")
+// requireRunning rejects new orders after Stop. A controller that was never
+// started accepts them: backtests and direct users do not call Start. Callers
+// must hold c.mtx.
+func (c *Controller) requireRunning() error {
+	if c.status == StatusStopped {
+		return ErrBotStopped
 	}
+	return nil
 }
 
-func (c *Controller) Stop() {
+func (c *Controller) Start() {
+	c.mtx.Lock()
 	if c.status == StatusRunning {
-		c.status = StatusStopped
-		c.updateOrders()
-		c.finish <- true
-		log.Info("Bot stopped.")
+		c.mtx.Unlock()
+		return
 	}
+	c.status = StatusRunning
+	c.mtx.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(c.tickerInterval)
+		for {
+			select {
+			case <-ticker.C:
+				c.updateOrders()
+			case <-c.finish:
+				ticker.Stop()
+				return
+			}
+		}
+	}()
+	log.Info("Bot started.")
+}
+
+// Stop settles the pending fills and rejects new orders until Start is called
+// again. Cancel keeps working, so open orders can still be cleaned up.
+func (c *Controller) Stop() {
+	c.mtx.Lock()
+	if c.status != StatusRunning {
+		c.mtx.Unlock()
+		return
+	}
+	c.status = StatusStopped
+	c.mtx.Unlock()
+
+	c.updateOrders()
+	c.finish <- true
+	log.Info("Bot stopped.")
 }
 
 func (c *Controller) Account() (model.Account, error) {
@@ -564,6 +607,10 @@ func (c *Controller) CreateOrderOCO(side model.SideType, pair string, size, pric
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 
+	if err := c.requireRunning(); err != nil {
+		return nil, err
+	}
+
 	log.Infof("[ORDER] Creating OCO order for %s", pair)
 	orders, err := c.exchange.CreateOrderOCO(side, pair, size, price, stop, stopLimit)
 	if err != nil {
@@ -587,6 +634,10 @@ func (c *Controller) CreateOrderLimit(side model.SideType, pair string, size, li
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 
+	if err := c.requireRunning(); err != nil {
+		return model.Order{}, err
+	}
+
 	log.Infof("[ORDER] Creating LIMIT %s order for %s", side, pair)
 	order, err := c.exchange.CreateOrderLimit(side, pair, size, limit)
 	if err != nil {
@@ -607,6 +658,10 @@ func (c *Controller) CreateOrderLimit(side model.SideType, pair string, size, li
 func (c *Controller) CreateOrderMarketQuote(side model.SideType, pair string, amount float64) (model.Order, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
+
+	if err := c.requireRunning(); err != nil {
+		return model.Order{}, err
+	}
 
 	log.Infof("[ORDER] Creating MARKET %s order for %s", side, pair)
 	order, err := c.exchange.CreateOrderMarketQuote(side, pair, amount)
@@ -632,6 +687,10 @@ func (c *Controller) CreateOrderMarket(side model.SideType, pair string, size fl
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 
+	if err := c.requireRunning(); err != nil {
+		return model.Order{}, err
+	}
+
 	log.Infof("[ORDER] Creating MARKET %s order for %s", side, pair)
 	order, err := c.exchange.CreateOrderMarket(side, pair, size)
 	if err != nil {
@@ -655,6 +714,10 @@ func (c *Controller) CreateOrderMarket(side model.SideType, pair string, size fl
 func (c *Controller) CreateOrderStop(pair string, size float64, limit float64) (model.Order, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
+
+	if err := c.requireRunning(); err != nil {
+		return model.Order{}, err
+	}
 
 	log.Infof("[ORDER] Creating STOP order for %s", pair)
 	order, err := c.exchange.CreateOrderStop(pair, size, limit)

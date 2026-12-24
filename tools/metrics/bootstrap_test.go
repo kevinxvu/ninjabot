@@ -18,3 +18,9 @@ func TestBootstrap(t *testing.T) {
 	require.InDelta(t, 12.9, result.Lower, 0.1)
 	require.InDelta(t, 17.7, result.Upper, 0.1)
 }
+
+func TestBootstrap_Reproducible(t *testing.T) {
+	values := []float64{-3, 1, 4, -1, 5, 9, -2, 6}
+	require.Equal(t, Bootstrap(values, Mean, 1000, 0.95), Bootstrap(values, Mean, 1000, 0.95))
+	require.Zero(t, Bootstrap(nil, Mean, 1000, 0.95))
+}

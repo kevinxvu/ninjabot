@@ -381,6 +381,7 @@ func newFutureOrder(order *futures.Order) model.Order {
 		Status:     model.OrderStatusType(order.Status),
 		Price:      price,
 		Quantity:   quantity,
+		Stop:       parseStop(order.StopPrice),
 	}
 }
 

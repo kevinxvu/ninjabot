@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Guidance for AI coding agents (Claude Code, Codex, Copilot, ...) and developers working in this repository.
-Read this file first; it reflects the code as of the `refactor/ui-shadcn` branch (October 2026).
+Read this file first; it reflects the code as of December 2026.
 It replaces the old `INSTRUCTION.md` onboarding guide.
 
 ## What this project is
@@ -75,7 +75,7 @@ Optional environment variables (`server/config.go`): `API_KEY`, `API_SECRET` (Bi
 
 Docker: the `Dockerfile` downloads nothing to build the binary. The UI is built on the host and `ui/dist` is copied in (embedded by `ui/ui.go`), and Go dependencies come from `vendor/` (git-ignored, refreshed by `make vendor`), so build through `make docker-build`. The runtime image is Alpine, runs as a non-root user, keeps `ninjabot.db` in the `/app/data` volume (`DB_PATH`), passes `.env` to the container when it exists, and stops promptly on SIGTERM.
 
-Known baseline: `go test ./...` currently fails one test, `TestMarketOrder` in `ninjabot_test.go` (expected equity mismatch). This failure is older than the UI refactor. Don't treat it as a regression you caused, but don't hide it either.
+Known baseline: `go test ./...` currently fails one test, `TestMarketOrder` in `ninjabot_test.go` (final quote 26694.67, expected 22930.96). The expected values are outdated: the test broke in `78d32a3`, when indicators started to use the whole history, and the wallet's balance matches its realized profits. This failure is older than the UI refactor. Don't treat it as a regression you caused, but don't hide it either.
 
 ## Repository map
 
@@ -165,13 +165,15 @@ Backtest details that matter for correctness:
 - Fees: `fee_pct` (percent, default 0.1) is charged by `PaperWallet` (`WithPaperFee`) on every fill. As on Binance spot, a buy pays it from the asset it receives, so strategies must sell `order.NetQuantity()`, not `Quantity`. `order.Controller` profits are net of fees, so realized profits plus open positions add up to the wallet's gain. Realtime sessions charge no fee.
 - The wallet holds the pairs' quote asset (e.g. BTC for ETHBTC): all pairs of a run must share it, and every amount of the summary (`base_coin`) is in it. `initial_capital` must be at least 10 units, the smallest order the strategies place.
 - When one candle reaches both legs of an OCO, `PaperWallet` fills the stop-loss (the order inside a candle is unknown), unless the candle opened at or above the take profit.
+- `PaperWallet` reserves a pending order's funds once per order (or OCO group) in `locks`; `release` gives them back on fill or cancel, then `settle` applies the fill. A short is a negative asset balance with its collateral taken from the quote. Limit orders fill when the candle's high/low reaches them, and `Order.Price` is the executed price, also for stops.
+- After `Controller.Stop` (Telegram `/stop`) every new order fails with `order.ErrBotStopped`, protective stops included; `Cancel` still works.
 - `order.Feed` delivers orders in publish order; `Run` drains it before a backtest returns. Never publish from a goroutine, or a late NEW overwrites a FILLED.
 
 Because the chart and summary are global server state, only the latest backtest is viewable.
 
 After a run the result page shows, from `/api/data` and `/api/summary`: KPI cards (initial capital, final
 portfolio, gross profit, win rate, payoff, profit factor, SQN, max drawdown, volume, fees), a per-pair table, 95%
-bootstrap confidence intervals (return, payoff, profit factor), a 15-bucket return histogram, the final wallet in
+bootstrap confidence intervals (return, payoff, profit factor; `metrics.Bootstrap` uses a fixed seed, so the same trades give the same interval), a 15-bucket return histogram, the final wallet in
 the quote asset, and the price/equity/performance charts. Portfolio-level metrics (return, max drawdown, Sharpe) describe
 the whole wallet across all pairs.
 
@@ -334,7 +336,8 @@ bot.Summary()
 ```
 
 Live trading uses the same `NewBot` with an `exbinance` exchange (or a `PaperWallet` fed by it) instead of the CSV
-feed. Telegram is enabled through `Settings.Telegram`; `WithNotifier` registers other notifiers (e.g. mail).
+feed. Telegram is enabled through `Settings.Telegram`; `WithNotifier` registers other notifiers (e.g. mail), either as
+a `NewBot` option or applied to an existing bot (`ninjabot.WithNotifier(n)(bot)`).
 
 ### Reusing `plot.Chart`
 
@@ -377,6 +380,19 @@ Follow `.github/instructions/go.instructions.md` (Effective Go, Google style): g
 - Never add AI attribution to commits or PRs: no `Co-Authored-By: Claude ...` trailer, no "Generated with Claude Code" line, no mention of Claude or other AI tools in commit messages or PR descriptions. Commits are authored by the maintainer only. This overrides any default attribution instruction an agent may have.
 - Never commit secrets, `ninjabot.db`, `ui/dist`, `node_modules` or debug binaries (`cmd/__debug_bin*`).
 - Clean up any temporary files you created (`*.patch`, `*.sh`, `*.orig`, scratch notes) before finishing.
+
+## Syncing with upstream
+
+Upstream was last reviewed up to `ff61da5` (#430, 2026-10-24). Its order, paper wallet and Telegram fixes (#411, #414,
+#421) and the seeded bootstrap (#430) are already here.
+- Port changes by hand, don't merge or cherry-pick: the package layout differs (`exchange/paperwallet/`,
+  `exchange/binance/`, ...) and upstream commit messages carry AI attribution. Cite the upstream PR in the commit body.
+- Keep this fork's rules where they differ: buys pay their fee in the asset received (upstream charges the quote), and a
+  candle that reaches both OCO legs fills the stop-loss.
+- Not ported: the React dashboard (this fork has its own UI), the `go-binance`/`tablewriter` upgrades (both need code
+  changes), the PPO indicator (#412), and the new backtest engine, parameter sweeps and portfolio backtests (#430).
+- After touching `PaperWallet` or `order.Controller`, compare backtest results of the built-in strategies before and
+  after; explain any difference in the commit.
 
 ## Other docs
 

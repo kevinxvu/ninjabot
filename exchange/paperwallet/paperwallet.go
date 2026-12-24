@@ -2,7 +2,6 @@ package paperwallet
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -24,6 +23,13 @@ type assetInfo struct {
 	Lock float64
 }
 
+// orderLock is what a pending order (or OCO group) reserves until it fills or
+// is canceled.
+type orderLock struct {
+	asset float64 // sold out of a long position
+	quote float64 // pays a buy, or is the collateral of a short entry
+}
+
 type AssetValue struct {
 	Time  time.Time
 	Value float64
@@ -40,7 +46,9 @@ type PaperWallet struct {
 	initialValue  float64
 	feeder        service.Feeder
 	orders        []model.Order
-	pendingOrders map[string][]int // pair -> order indices for fast lookup
+	ordersByID    map[int64]int        // exchange ID -> index in orders
+	pendingOrders map[string][]int     // pair -> order indices for fast lookup
+	locks         map[int64]*orderLock // order or OCO group ID -> reserved funds
 	assets        map[string]*assetInfo
 	avgShortPrice map[string]float64
 	avgLongPrice  map[string]float64
@@ -97,7 +105,9 @@ func NewPaperWallet(ctx context.Context, baseCoin string, options ...PaperWallet
 		ctx:           ctx,
 		baseCoin:      baseCoin,
 		orders:        make([]model.Order, 0, 100), // Pre-allocate with capacity
+		ordersByID:    make(map[int64]int),
 		pendingOrders: make(map[string][]int),
+		locks:         make(map[int64]*orderLock),
 		assets:        make(map[string]*assetInfo),
 		firstCandle:   make(map[string]model.Candle),
 		lastCandle:    make(map[string]model.Candle),
@@ -296,87 +306,138 @@ func (p *PaperWallet) Summary() {
 	fmt.Println("-------------------")
 }
 
-func (p *PaperWallet) validateFunds(side model.SideType, pair string, amount, value float64, fill bool) error {
-	asset, quote := xch.SplitAssetQuote(pair)
-	if _, ok := p.assets[asset]; !ok {
-		p.assets[asset] = &assetInfo{}
+// quantityDust is the relative size under which a leftover balance is only
+// floating point noise.
+const quantityDust = 1e-9
+
+// ensureAssets creates the missing balance entries of a pair.
+func (p *PaperWallet) ensureAssets(pair string) (asset, quote *assetInfo) {
+	assetTick, quoteTick := xch.SplitAssetQuote(pair)
+	for _, tick := range []string{assetTick, quoteTick} {
+		if _, ok := p.assets[tick]; !ok {
+			p.assets[tick] = &assetInfo{}
+		}
 	}
+	return p.assets[assetTick], p.assets[quoteTick]
+}
 
-	if _, ok := p.assets[quote]; !ok {
-		p.assets[quote] = &assetInfo{}
+// splitFill divides an order in the part that closes the opposite position and
+// the part that opens a new one.
+func splitFill(side model.SideType, position, amount float64) (closing, opening float64) {
+	if side == model.SideTypeBuy {
+		position = -position
 	}
-
-	funds := p.assets[quote].Free
-	if side == model.SideTypeSell {
-		if p.assets[asset].Free > 0 {
-			funds += p.assets[asset].Free * value
-		}
-
-		if funds < amount*value {
-			return &xch.OrderError{
-				Err:      xch.ErrInsufficientFunds,
-				Pair:     pair,
-				Quantity: amount,
-			}
-		}
-
-		lockedAsset := math.Min(math.Max(p.assets[asset].Free, 0), amount) // ignore negative asset amount to lock
-		lockedQuote := (amount - lockedAsset) * value
-
-		p.assets[asset].Free -= lockedAsset
-		p.assets[quote].Free -= lockedQuote
-		if fill {
-			p.updateAveragePrice(side, pair, amount, value)
-			if lockedQuote > 0 { // entering in short position
-				p.assets[asset].Free -= amount
-			} else { // liquidating long position
-				p.assets[quote].Free += amount * value
-
-			}
-		} else {
-			p.assets[asset].Lock += lockedAsset
-			p.assets[quote].Lock += lockedQuote
-		}
-
-		log.Debugf("%s -> LOCK = %f / FREE %f", asset, p.assets[asset].Lock, p.assets[asset].Free)
-	} else { // SideTypeBuy
-		var liquidShortValue float64
-		if p.assets[asset].Free < 0 {
-			v := math.Abs(p.assets[asset].Free)
-			liquidShortValue = 2*v*p.avgShortPrice[pair] - v*value // liquid price of short position
-			funds += liquidShortValue
-		}
-
-		amountToBuy := amount
-		if p.assets[asset].Free < 0 {
-			amountToBuy = amount + p.assets[asset].Free
-		}
-
-		if funds < amountToBuy*value {
-			return &xch.OrderError{
-				Err:      xch.ErrInsufficientFunds,
-				Pair:     pair,
-				Quantity: amount,
-			}
-		}
-
-		lockedAsset := math.Min(-math.Min(p.assets[asset].Free, 0), amount) // ignore positive amount to lock
-		lockedQuote := (amount-lockedAsset)*value - liquidShortValue
-
-		p.assets[asset].Free += lockedAsset
-		p.assets[quote].Free -= lockedQuote
-
-		if fill {
-			p.updateAveragePrice(side, pair, amount, value)
-			p.assets[asset].Free += amount - lockedAsset
-		} else {
-			p.assets[asset].Lock += lockedAsset
-			p.assets[quote].Lock += lockedQuote
-		}
-		log.Debugf("%s -> LOCK = %f / FREE %f", asset, p.assets[asset].Lock, p.assets[asset].Free)
+	closing = math.Min(math.Max(position, 0), amount)
+	opening = amount - closing
+	if opening <= amount*quantityDust {
+		return amount, 0
 	}
+	return closing, opening
+}
 
+// checkFunds verifies that the wallet can afford an order.
+//
+// A short is a negative asset balance backed by collateral: entering takes
+// price*quantity from the quote, and closing gives back 2*avg - price per unit
+// (collateral plus profit). Only the part of an order that opens a position
+// needs quote.
+func (p *PaperWallet) checkFunds(side model.SideType, pair string, amount, price float64) error {
+	asset, quote := p.ensureAssets(pair)
+	closing, opening := splitFill(side, asset.Free, amount)
+
+	funds := quote.Free
+	if side == model.SideTypeBuy && closing > 0 {
+		funds += closing * (2*p.avgShortPrice[pair] - price)
+	}
+	if funds < opening*price {
+		return &xch.OrderError{
+			Err:      xch.ErrInsufficientFunds,
+			Pair:     pair,
+			Quantity: amount,
+		}
+	}
 	return nil
+}
+
+// reserve locks the funds of a pending order under key. The part of a buy that
+// covers a short is paid by the short itself, so it reserves nothing.
+func (p *PaperWallet) reserve(key int64, side model.SideType, pair string, amount, price float64) {
+	asset, quote := p.ensureAssets(pair)
+	closing, opening := splitFill(side, asset.Free, amount)
+
+	lock := &orderLock{quote: opening * price}
+	if side == model.SideTypeSell {
+		lock.asset = closing
+	}
+	asset.Free -= lock.asset
+	asset.Lock += lock.asset
+	quote.Free -= lock.quote
+	quote.Lock += lock.quote
+	p.locks[key] = lock
+
+	log.Debugf("%s -> LOCK = %f / FREE %f", pair, asset.Lock, asset.Free)
+}
+
+// release gives the funds reserved under key back. It does nothing when they
+// were already released.
+func (p *PaperWallet) release(key int64, pair string) {
+	lock, ok := p.locks[key]
+	if !ok {
+		return
+	}
+	delete(p.locks, key)
+
+	asset, quote := p.ensureAssets(pair)
+	asset.Lock -= lock.asset
+	asset.Free += lock.asset
+	quote.Lock -= lock.quote
+	quote.Free += lock.quote
+}
+
+// settle applies a fill at price to the free balances and charges its fee. The
+// caller has checked the funds and released the order's reservation.
+func (p *PaperWallet) settle(order *model.Order, price, feeRate float64) {
+	asset, quote := p.ensureAssets(order.Pair)
+	covering := asset.Free < 0
+	closing, opening := splitFill(order.Side, asset.Free, order.Quantity)
+
+	// Reads the position held before the fill.
+	p.updateAveragePrice(order.Side, order.Pair, order.Quantity, price)
+
+	if order.Side == model.SideTypeSell {
+		asset.Free -= order.Quantity
+		quote.Free += closing*price - opening*price // proceeds minus collateral
+	} else {
+		asset.Free += order.Quantity
+		quote.Free += closing*(2*p.avgShortPrice[order.Pair]-price) - opening*price
+	}
+	if closing > 0 && math.Abs(asset.Free) <= order.Quantity*quantityDust {
+		asset.Free = 0
+	}
+
+	p.volume[order.Pair] += order.Quantity * price
+	p.chargeFee(order, price, feeRate, !covering)
+
+	log.Debugf("%s -> LOCK = %f / FREE %f", order.Pair, asset.Lock, asset.Free)
+}
+
+// lockKey is the ID under which an order's funds are reserved: the legs of an
+// OCO share one reservation.
+func lockKey(order model.Order) int64 {
+	if order.GroupID != nil {
+		return *order.GroupID
+	}
+	return order.ExchangeID
+}
+
+// addOrder stores an order, indexing it for the next candles while it is open.
+func (p *PaperWallet) addOrder(order model.Order) {
+	idx := len(p.orders)
+	p.orders = append(p.orders, order)
+	p.ordersByID[order.ExchangeID] = idx
+	if order.Status == model.OrderStatusTypeNew {
+		p.pendingOrders[order.Pair] = append(p.pendingOrders[order.Pair], idx)
+	}
 }
 
 func (p *PaperWallet) updateAveragePrice(side model.SideType, pair string, amount, value float64) {
@@ -406,8 +467,9 @@ func (p *PaperWallet) updateAveragePrice(side model.SideType, pair string, amoun
 
 	// actual long + order sell
 	if actualQty > 0 && side == model.SideTypeSell {
-		profitValue := amount*value - math.Min(amount, actualQty)*p.avgLongPrice[pair]
-		percentage := profitValue / (amount * p.avgLongPrice[pair])
+		closed := math.Min(amount, actualQty)
+		profitValue := closed * (value - p.avgLongPrice[pair])
+		percentage := profitValue / (closed * p.avgLongPrice[pair])
 		log.Infof("PROFIT = %.4f %s (%.2f %%)", profitValue, quote, percentage*100.0) // TODO: store profits
 
 		if amount <= actualQty { // not enough quantity to close the position
@@ -429,8 +491,9 @@ func (p *PaperWallet) updateAveragePrice(side model.SideType, pair string, amoun
 
 	// actual short + order buy
 	if actualQty < 0 && side == model.SideTypeBuy {
-		profitValue := math.Min(amount, -actualQty)*p.avgShortPrice[pair] - amount*value
-		percentage := profitValue / (amount * p.avgShortPrice[pair])
+		closed := math.Min(amount, -actualQty)
+		profitValue := closed * (p.avgShortPrice[pair] - value)
+		percentage := profitValue / (closed * p.avgShortPrice[pair])
 		log.Infof("PROFIT = %.4f %s (%.2f %%)", profitValue, quote, percentage*100.0) // TODO: store profits
 
 		if amount <= -actualQty { // not enough quantity to close the position
@@ -470,10 +533,6 @@ func (p *PaperWallet) OnCandle(candle model.Candle) {
 		return
 	}
 
-	if _, ok := p.volume[candle.Pair]; !ok {
-		p.volume[candle.Pair] = 0
-	}
-
 	// Process only pending orders for this pair
 	completedIndices := make([]int, 0, len(pendingIndices))
 	for _, i := range pendingIndices {
@@ -483,75 +542,23 @@ func (p *PaperWallet) OnCandle(candle model.Candle) {
 			continue
 		}
 
-		asset, quote := xch.SplitAssetQuote(order.Pair)
-		if order.Side == model.SideTypeBuy && order.Price >= candle.Close {
-			if _, ok := p.assets[asset]; !ok {
-				p.assets[asset] = &assetInfo{}
-			}
-
-			p.volume[candle.Pair] += order.Price * order.Quantity
-			p.orders[i].UpdatedAt = candle.Time
-			p.orders[i].Status = model.OrderStatusTypeFilled
-			completedIndices = append(completedIndices, i)
-
-			// update assets size
-			covering := p.assets[asset].Free < 0
-			p.updateAveragePrice(order.Side, order.Pair, order.Quantity, order.Price)
-			p.assets[asset].Free = p.assets[asset].Free + order.Quantity
-			p.assets[quote].Lock = p.assets[quote].Lock - order.Price*order.Quantity
-			p.chargeFee(&p.orders[i], order.Price, p.makerFee, !covering)
+		price, ok := fillPrice(order, candle)
+		if !ok || p.stopFillsFirst(order, candle) {
+			continue
 		}
 
-		if order.Side == model.SideTypeSell {
-			var orderPrice float64
-			fee := p.makerFee
-			if (order.Type == model.OrderTypeLimit ||
-				order.Type == model.OrderTypeLimitMaker ||
-				order.Type == model.OrderTypeTakeProfit ||
-				order.Type == model.OrderTypeTakeProfitLimit) &&
-				candle.High >= order.Price {
-				if p.stopFillsFirst(order, candle) {
-					continue // the stop leg comes later in this loop
-				}
-				orderPrice = order.Price
-			} else if (order.Type == model.OrderTypeStopLossLimit ||
-				order.Type == model.OrderTypeStopLoss) &&
-				candle.Low <= *order.Stop {
-				orderPrice = *order.Stop
-				fee = p.takerFee
-			} else {
-				continue
-			}
-
-			// Cancel other orders from same group
-			if order.GroupID != nil {
-				for j, groupOrder := range p.orders {
-					if groupOrder.GroupID != nil && *groupOrder.GroupID == *order.GroupID &&
-						groupOrder.ExchangeID != order.ExchangeID {
-						p.orders[j].Status = model.OrderStatusTypeCanceled
-						p.orders[j].UpdatedAt = candle.Time
-						break
-					}
-				}
-			}
-
-			if _, ok := p.assets[quote]; !ok {
-				p.assets[quote] = &assetInfo{}
-			}
-
-			orderVolume := order.Quantity * orderPrice
-
-			p.volume[candle.Pair] += orderVolume
-			p.orders[i].UpdatedAt = candle.Time
-			p.orders[i].Status = model.OrderStatusTypeFilled
-			completedIndices = append(completedIndices, i)
-
-			// update assets size
-			p.updateAveragePrice(order.Side, order.Pair, order.Quantity, orderPrice)
-			p.assets[asset].Lock = p.assets[asset].Lock - order.Quantity
-			p.assets[quote].Free = p.assets[quote].Free + order.Quantity*orderPrice
-			p.chargeFee(&p.orders[i], orderPrice, fee, false)
+		// Cancel the other legs of the group
+		if order.GroupID != nil {
+			p.cancelGroup(*order.GroupID, order.ExchangeID, candle.Time)
 		}
+
+		p.release(lockKey(order), order.Pair)
+		filled := &p.orders[i]
+		filled.UpdatedAt = candle.Time
+		filled.Status = model.OrderStatusTypeFilled
+		filled.Price = price
+		p.settle(filled, price, p.feeRate(order.Type))
+		completedIndices = append(completedIndices, i)
 	}
 
 	// Remove completed orders from pending index
@@ -562,21 +569,79 @@ func (p *PaperWallet) OnCandle(candle model.Candle) {
 	p.updateEquityValues(candle)
 }
 
+// feeRate returns the maker fee for orders that rest on the book, and the taker
+// fee for market and triggered stop orders.
+func (p *PaperWallet) feeRate(orderType model.OrderType) float64 {
+	if isLimit(orderType) {
+		return p.makerFee
+	}
+	return p.takerFee
+}
+
+// isLimit reports whether an order type fills at its own price.
+func isLimit(orderType model.OrderType) bool {
+	switch orderType {
+	case model.OrderTypeLimit, model.OrderTypeLimitMaker,
+		model.OrderTypeTakeProfit, model.OrderTypeTakeProfitLimit:
+		return true
+	}
+	return false
+}
+
+// fillPrice reports whether the candle fills a pending order, and at which
+// price. A buy limit rests below the market and a buy stop above it; sells
+// mirror them.
+func fillPrice(order model.Order, candle model.Candle) (float64, bool) {
+	if isLimit(order.Type) {
+		if order.Side == model.SideTypeBuy {
+			return order.Price, candle.Low <= order.Price
+		}
+		return order.Price, candle.High >= order.Price
+	}
+	if order.Stop == nil {
+		return 0, false
+	}
+	if order.Side == model.SideTypeBuy {
+		return *order.Stop, candle.High >= *order.Stop
+	}
+	return *order.Stop, candle.Low <= *order.Stop
+}
+
 // stopFillsFirst reports whether the stop leg of an OCO takes the candle that
 // also reached its take profit. A candle does not tell which level was touched
 // first, so the loss is assumed unless it already opened at the take profit.
 func (p *PaperWallet) stopFillsFirst(takeProfit model.Order, candle model.Candle) bool {
-	if takeProfit.GroupID == nil || candle.Open >= takeProfit.Price {
+	if takeProfit.GroupID == nil || !isLimit(takeProfit.Type) {
+		return false
+	}
+	opened := candle.Open >= takeProfit.Price
+	if takeProfit.Side == model.SideTypeBuy {
+		opened = candle.Open <= takeProfit.Price
+	}
+	if opened {
 		return false
 	}
 	for _, i := range p.pendingOrders[takeProfit.Pair] {
 		leg := p.orders[i]
-		if leg.GroupID != nil && *leg.GroupID == *takeProfit.GroupID && leg.Stop != nil &&
+		if leg.GroupID != nil && *leg.GroupID == *takeProfit.GroupID && !isLimit(leg.Type) &&
 			leg.Status == model.OrderStatusTypeNew {
-			return candle.Low <= *leg.Stop
+			_, touched := fillPrice(leg, candle)
+			return touched
 		}
 	}
 	return false
+}
+
+// cancelGroup cancels the open orders of an OCO group, except the one given.
+func (p *PaperWallet) cancelGroup(groupID, except int64, at time.Time) {
+	for i := range p.orders {
+		order := &p.orders[i]
+		if order.GroupID != nil && *order.GroupID == groupID && order.ExchangeID != except &&
+			order.Status == model.OrderStatusTypeNew {
+			order.Status = model.OrderStatusTypeCanceled
+			order.UpdatedAt = at
+		}
+	}
 }
 
 // removeCompletedOrders removes completed order indices from the pending map
@@ -696,12 +761,17 @@ func (p *PaperWallet) CreateOrderOCO(side model.SideType, pair string,
 		return nil, xch.ErrInvalidQuantity
 	}
 
-	err := p.validateFunds(side, pair, size, price, false)
-	if err != nil {
+	// Both legs share one reservation. A buy may fill at the higher stop.
+	reservePrice := price
+	if side == model.SideTypeBuy {
+		reservePrice = math.Max(price, stop)
+	}
+	if err := p.checkFunds(side, pair, size, reservePrice); err != nil {
 		return nil, err
 	}
 
 	groupID := p.ID()
+	p.reserve(groupID, side, pair, size, reservePrice)
 	limitMaker := model.Order{
 		ExchangeID: p.ID(),
 		CreatedAt:  p.lastCandle[pair].Time,
@@ -730,10 +800,8 @@ func (p *PaperWallet) CreateOrderOCO(side model.SideType, pair string,
 		GroupID:    &groupID,
 		RefPrice:   p.lastCandle[pair].Close,
 	}
-	// Add orders and update pending index
-	orderIdx := len(p.orders)
-	p.orders = append(p.orders, limitMaker, stopOrder)
-	p.pendingOrders[pair] = append(p.pendingOrders[pair], orderIdx, orderIdx+1)
+	p.addOrder(limitMaker)
+	p.addOrder(stopOrder)
 
 	return []model.Order{limitMaker, stopOrder}, nil
 }
@@ -748,8 +816,7 @@ func (p *PaperWallet) CreateOrderLimit(side model.SideType, pair string,
 		return model.Order{}, xch.ErrInvalidQuantity
 	}
 
-	err := p.validateFunds(side, pair, size, limit, false)
-	if err != nil {
+	if err := p.checkFunds(side, pair, size, limit); err != nil {
 		return model.Order{}, err
 	}
 	order := model.Order{
@@ -763,10 +830,8 @@ func (p *PaperWallet) CreateOrderLimit(side model.SideType, pair string,
 		Price:      limit,
 		Quantity:   size,
 	}
-	// Add order and update pending index
-	orderIdx := len(p.orders)
-	p.orders = append(p.orders, order)
-	p.pendingOrders[pair] = append(p.pendingOrders[pair], orderIdx)
+	p.reserve(order.ExchangeID, order.Side, pair, size, limit)
+	p.addOrder(order)
 	return order, nil
 }
 
@@ -785,8 +850,7 @@ func (p *PaperWallet) CreateOrderStop(pair string, size float64, limit float64) 
 		return model.Order{}, xch.ErrInvalidQuantity
 	}
 
-	err := p.validateFunds(model.SideTypeSell, pair, size, limit, false)
-	if err != nil {
+	if err := p.checkFunds(model.SideTypeSell, pair, size, limit); err != nil {
 		return model.Order{}, err
 	}
 
@@ -802,10 +866,8 @@ func (p *PaperWallet) CreateOrderStop(pair string, size float64, limit float64) 
 		Stop:       &limit,
 		Quantity:   size,
 	}
-	// Add order and update pending index
-	orderIdx := len(p.orders)
-	p.orders = append(p.orders, order)
-	p.pendingOrders[pair] = append(p.pendingOrders[pair], orderIdx)
+	p.reserve(order.ExchangeID, order.Side, pair, size, limit)
+	p.addOrder(order)
 	return order, nil
 }
 
@@ -814,18 +876,10 @@ func (p *PaperWallet) createOrderMarket(side model.SideType, pair string, size f
 		return model.Order{}, xch.ErrInvalidQuantity
 	}
 
-	asset, _ := xch.SplitAssetQuote(pair)
-	covering := p.assets[asset] != nil && p.assets[asset].Free < 0
-	err := p.validateFunds(side, pair, size, p.lastCandle[pair].Close, true)
-	if err != nil {
+	price := p.lastCandle[pair].Close
+	if err := p.checkFunds(side, pair, size, price); err != nil {
 		return model.Order{}, err
 	}
-
-	if _, ok := p.volume[pair]; !ok {
-		p.volume[pair] = 0
-	}
-
-	p.volume[pair] += p.lastCandle[pair].Close * size
 
 	order := model.Order{
 		ExchangeID: p.ID(),
@@ -835,13 +889,12 @@ func (p *PaperWallet) createOrderMarket(side model.SideType, pair string, size f
 		Side:       side,
 		Type:       model.OrderTypeMarket,
 		Status:     model.OrderStatusTypeFilled,
-		Price:      p.lastCandle[pair].Close,
+		Price:      price,
 		Quantity:   size,
 	}
 
-	p.chargeFee(&order, order.Price, p.takerFee, !covering)
-
-	p.orders = append(p.orders, order)
+	p.settle(&order, price, p.takerFee)
+	p.addOrder(order)
 
 	return order, nil
 }
@@ -863,30 +916,29 @@ func (p *PaperWallet) CreateOrderMarketQuote(side model.SideType, pair string,
 	return p.createOrderMarket(side, pair, quantityFloat)
 }
 
+// Cancel cancels an open order and releases its funds. Canceling a leg of an
+// OCO cancels the whole group, as exchanges do. It fails with ErrOrderNotOpen
+// when the order was already filled or canceled.
 func (p *PaperWallet) Cancel(order model.Order) error {
 	p.Lock()
 	defer p.Unlock()
 
-	for i, o := range p.orders {
-		if o.ExchangeID == order.ExchangeID {
-			p.orders[i].Status = model.OrderStatusTypeCanceled
-
-			// unlock funds
-			assset, quote := xch.SplitAssetQuote(o.Pair)
-			// we have open long position
-			if p.assets[assset].Lock > 0 && o.Side == model.SideTypeSell {
-				p.assets[assset].Free += o.Quantity
-				p.assets[assset].Lock -= o.Quantity
-			} else {
-				// we don't have open long position
-				if p.assets[assset].Lock == 0 {
-					amount := order.Price * order.Quantity
-					p.assets[quote].Free += amount
-					p.assets[quote].Lock -= amount
-				}
-			}
-		}
+	idx, ok := p.ordersByID[order.ExchangeID]
+	if !ok {
+		return xch.ErrOrderNotFound
 	}
+	target := &p.orders[idx]
+	if target.Status != model.OrderStatusTypeNew {
+		return &xch.OrderError{Err: xch.ErrOrderNotOpen, Pair: target.Pair, Quantity: target.Quantity}
+	}
+
+	now := p.lastCandle[target.Pair].Time
+	target.Status = model.OrderStatusTypeCanceled
+	target.UpdatedAt = now
+	if target.GroupID != nil {
+		p.cancelGroup(*target.GroupID, target.ExchangeID, now)
+	}
+	p.release(lockKey(*target), target.Pair)
 	return nil
 }
 
@@ -894,12 +946,10 @@ func (p *PaperWallet) Order(_ string, id int64) (model.Order, error) {
 	p.Lock()
 	defer p.Unlock()
 
-	for _, order := range p.orders {
-		if order.ExchangeID == id {
-			return order, nil
-		}
+	if idx, ok := p.ordersByID[id]; ok {
+		return p.orders[idx], nil
 	}
-	return model.Order{}, errors.New("order not found")
+	return model.Order{}, xch.ErrOrderNotFound
 }
 
 func (p *PaperWallet) CandlesByPeriod(ctx context.Context, pair, period string,

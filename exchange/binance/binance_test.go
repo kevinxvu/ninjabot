@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"testing"
 
+	gobinance "github.com/adshao/go-binance/v2"
+	"github.com/adshao/go-binance/v2/futures"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/rodrigo-brito/ninjabot/model"
 )
@@ -50,4 +53,20 @@ func TestFormatQuantity(t *testing.T) {
 			assert.Equal(t, tc.expected, b.formatPrice(tc.pair, tc.quantity))
 		})
 	}
+}
+
+func TestNewOrder_KeepsStopAndGroup(t *testing.T) {
+	order := newOrder(&gobinance.Order{OrderID: 1, Price: "90", OrigQuantity: "1", StopPrice: "95.5", OrderListId: 7})
+	require.NotNil(t, order.Stop)
+	require.Equal(t, 95.5, *order.Stop)
+	require.NotNil(t, order.GroupID)
+	require.Equal(t, int64(7), *order.GroupID)
+
+	order = newOrder(&gobinance.Order{OrderID: 2, Price: "90", OrigQuantity: "1", StopPrice: "0.0", OrderListId: -1})
+	require.Nil(t, order.Stop)
+	require.Nil(t, order.GroupID)
+
+	future := newFutureOrder(&futures.Order{OrderID: 3, Price: "0", OrigQuantity: "1", StopPrice: "80"})
+	require.NotNil(t, future.Stop)
+	require.Equal(t, 80.0, *future.Stop)
 }

@@ -45,6 +45,9 @@ func (q *PriorityQueue) Push(item Item) {
 // PopLock returns a channel that receives an item after each Push. Pending
 // sends are dropped once ctx is cancelled, so no goroutine stays blocked.
 func (q *PriorityQueue) PopLock(ctx context.Context) <-chan Item {
+	q.Lock()
+	defer q.Unlock()
+
 	ch := make(chan Item)
 	q.notifyCallbacks = append(q.notifyCallbacks, func(_ Item) {
 		select {

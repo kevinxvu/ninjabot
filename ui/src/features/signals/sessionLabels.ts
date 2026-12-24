@@ -9,6 +9,11 @@ export function sessionStrategyLabel(session: SignalSession) {
   return `${session.strategy}${periods}`;
 }
 
+/** The user wants the session running (it runs, or waits for an automatic restart), so it can be stopped. */
+export function canStop(session: SignalSession) {
+  return session.status === 'running' || !!session.auto_resume;
+}
+
 /** Short, stable session identifier for telling similar sessions apart. */
 export function shortSessionId(session: SignalSession) {
   return `#${session.id.slice(0, 8)}`;

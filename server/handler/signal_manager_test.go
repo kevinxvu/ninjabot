@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rodrigo-brito/ninjabot"
 	"github.com/rodrigo-brito/ninjabot/model"
+	"github.com/rodrigo-brito/ninjabot/storage"
 	"github.com/rodrigo-brito/ninjabot/strategy/strategies"
 	"github.com/stretchr/testify/require"
 )
@@ -13,7 +15,7 @@ import (
 func TestRealtimeChartCandleLimitUsesStrategyWarmup(t *testing.T) {
 	strategy := strategies.NewCrossEMA("1h", 8, 21)
 
-	require.Equal(t, strategy.WarmupPeriod(), realtimeChartCandleLimit(strategy))
+	require.Equal(t, ninjabot.PreloadLimit(strategy.WarmupPeriod()), realtimeChartCandleLimit(strategy))
 }
 
 func TestRealtimeChartStartTimeIncludesStrategyWarmup(t *testing.T) {
@@ -26,7 +28,7 @@ func TestRealtimeChartStartTimeIncludesStrategyWarmup(t *testing.T) {
 
 	start := realtimeChartStartTime(session, strategy, createdAt.Add(time.Hour))
 
-	require.Equal(t, createdAt.Add(-22*time.Hour), start)
+	require.Equal(t, createdAt.Add(-5*22*time.Hour), start)
 }
 
 func TestRealtimeChartStartTimeCapsLongSessions(t *testing.T) {
@@ -111,6 +113,37 @@ func TestNormalizeStartRequest(t *testing.T) {
 		},
 		{name: "missing amount", modify: func(r *StartSignalRequest) { r.InitialAmount = 0 }, wantErr: "missing required fields"},
 		{name: "unknown pair", modify: func(r *StartSignalRequest) { r.Pair = "FOOBAR" }, wantErr: "unsupported pair"},
+		{name: "asset outside the pair", modify: func(r *StartSignalRequest) { r.InitialAsset = "ETH" }, wantErr: "initial_asset must be BTC or USDT"},
+		{name: "amount below the minimum order", modify: func(r *StartSignalRequest) { r.InitialAmount = 9 }, wantErr: "at least 10 USDT"},
+		{
+			name: "small amount in BTC",
+			modify: func(r *StartSignalRequest) {
+				r.Pair, r.InitialAsset, r.InitialAmount = "ETHBTC", "BTC", 0.05
+			},
+			check: func(t *testing.T, r StartSignalRequest) { require.Equal(t, 0.05, r.InitialAmount) },
+		},
+		{
+			name:   "default fee",
+			modify: func(*StartSignalRequest) {},
+			check:  func(t *testing.T, r StartSignalRequest) { require.Equal(t, defaultFeePct, *r.FeePct) },
+		},
+		{
+			name:   "zero fee is kept",
+			modify: func(r *StartSignalRequest) { r.FeePct = new(float64) },
+			check:  func(t *testing.T, r StartSignalRequest) { require.Zero(t, *r.FeePct) },
+		},
+		{
+			name:   "fixed timeframe and fibonacci defaults",
+			modify: func(r *StartSignalRequest) { r.Strategy = "fibonacci" },
+			check: func(t *testing.T, r StartSignalRequest) {
+				require.Equal(t, "4h", r.Timeframe)
+				require.Equal(t, 5, r.FibPivot)
+				require.Equal(t, 0.618, r.FibLevel)
+			},
+		},
+		{name: "stop-loss too large", modify: func(r *StartSignalRequest) { r.StopLossPct = 100 }, wantErr: "stop_loss_pct"},
+		{name: "second exit on an OCO strategy", modify: func(r *StartSignalRequest) { r.Strategy, r.StopLossPct = "ocosell", 5 }, wantErr: "sets its own stop-loss"},
+		{name: "not available in realtime", modify: func(r *StartSignalRequest) { r.Strategy = "dca" }, wantErr: "unknown strategy"},
 		{name: "bad timeframe", modify: func(r *StartSignalRequest) { r.Timeframe = "abc" }, wantErr: "invalid timeframe"},
 		{name: "unknown strategy", modify: func(r *StartSignalRequest) { r.Strategy = "nope" }, wantErr: "unknown strategy"},
 		{
@@ -162,4 +195,88 @@ func TestStopSessionWaitsForBotExit(t *testing.T) {
 	session, err := h.db.GetSessionByID("s1")
 	require.NoError(t, err)
 	require.Equal(t, "stopped", session.Status)
+}
+
+func TestRecoverStaleSessions(t *testing.T) {
+	h := newSignalTestHandler(t)
+	created := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	at := func(hours int) time.Time { return created.Add(time.Duration(hours) * time.Hour) }
+	heartbeat := at(9)
+
+	tt := []struct {
+		name       string
+		lastActive *time.Time
+		events     []model.SessionEvent
+		orders     []model.Order
+		wantEvents []model.SessionEventType
+		stoppedAt  time.Time
+	}{
+		{
+			name:       "resumed run gets its own stop",
+			events:     []model.SessionEvent{{Type: "START", CreatedAt: at(0)}, {Type: "STOP", CreatedAt: at(1)}, {Type: "RESUME", CreatedAt: at(2)}},
+			wantEvents: []model.SessionEventType{"START", "STOP", "RESUME", "STOP"},
+			stoppedAt:  at(2),
+		},
+		{
+			name:       "stop is not before the last order",
+			events:     []model.SessionEvent{{Type: "START", CreatedAt: at(0)}},
+			orders:     []model.Order{{Pair: "BTCUSDT", CreatedAt: at(5), UpdatedAt: at(5)}},
+			wantEvents: []model.SessionEventType{"START", "STOP"},
+			stoppedAt:  at(6), // the 1h candle opened at 5h closed at 6h
+		},
+		{
+			name:       "heartbeat",
+			lastActive: &heartbeat,
+			events:     []model.SessionEvent{{Type: "START", CreatedAt: at(0)}},
+			wantEvents: []model.SessionEventType{"START", "STOP"},
+			stoppedAt:  heartbeat,
+		},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, h.db.CreateSession(&model.Session{
+				ID: tc.name, Type: "REALTIME_SIGNAL", Status: "running", Pair: "BTCUSDT", Timeframe: "1h",
+				CreatedAt: created, UpdatedAt: created, LastActiveAt: tc.lastActive, Events: tc.events, Orders: tc.orders,
+			}))
+
+			h.signalMgr.RecoverStaleSessions()
+
+			session, err := h.db.GetSessionByID(tc.name)
+			require.NoError(t, err)
+			require.Equal(t, "stopped", session.Status)
+			require.NotNil(t, session.StoppedAt)
+			require.True(t, tc.stoppedAt.Equal(*session.StoppedAt), "stopped at %s", session.StoppedAt)
+			var types []model.SessionEventType
+			for _, event := range session.Events {
+				types = append(types, event.Type)
+			}
+			require.Equal(t, tc.wantEvents, types)
+			require.True(t, tc.stoppedAt.Equal(session.Events[len(types)-1].CreatedAt))
+		})
+	}
+}
+
+func TestSetTelegramAlertsKeepsUpdatedAt(t *testing.T) {
+	h := newSignalTestHandler(t)
+	updated := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, h.db.CreateSession(&model.Session{ID: "s", Status: "stopped", UpdatedAt: updated}))
+
+	session, err := h.signalMgr.SetTelegramAlerts("s", true)
+
+	require.NoError(t, err)
+	require.True(t, session.TelegramAlerts)
+	require.True(t, updated.Equal(session.UpdatedAt))
+	_, err = h.signalMgr.SetTelegramAlerts("missing", true)
+	require.ErrorIs(t, err, storage.ErrNotFound)
+}
+
+func TestOrderSignalTime(t *testing.T) {
+	open := time.Date(2026, 5, 1, 8, 0, 0, 0, time.UTC)
+	order := model.Order{CreatedAt: open, UpdatedAt: open}
+
+	require.Equal(t, open.Add(4*time.Hour), orderSignalTime(order, "4h", open.Add(24*time.Hour)))
+	inside := open.Add(90 * time.Minute)
+	require.Equal(t, inside, orderSignalTime(order, "4h", inside), "never in the future")
+	require.Equal(t, open, orderSignalTime(order, "?", inside), "unknown timeframe")
 }

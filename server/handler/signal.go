@@ -43,6 +43,10 @@ func (h *Handler) HandleRealtimeSignal(w http.ResponseWriter, r *http.Request) {
 		if allowMethod(w, r, http.MethodGet) {
 			h.handleSessionChart(w, r, id)
 		}
+	case "history":
+		if allowMethod(w, r, http.MethodGet) {
+			h.handleSessionHistory(w, id)
+		}
 	case "telegram":
 		if allowMethod(w, r, http.MethodPost) {
 			h.handleSetSessionTelegram(w, r, id)
@@ -174,10 +178,11 @@ func (h *Handler) handleSessionChart(w http.ResponseWriter, r *http.Request, id 
 	}
 
 	asset, quote := exchange.SplitAssetQuote(session.Pair)
-	assetValues, equityValues := chart.EquityValuesByPair(session.Pair)
+	candles := chart.CandlesByPair(session.Pair)
+	assetValues, equityValues := sessionEquity(session, candles)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"candles":       chart.CandlesByPair(session.Pair),
+		"candles":       candles,
 		"indicators":    chart.IndicatorsByPair(session.Pair),
 		"shapes":        chart.ShapesByPair(session.Pair),
 		"events":        sessionEventsForDisplay(session),
@@ -206,6 +211,10 @@ func (h *Handler) handleGetRealtimeSignal(w http.ResponseWriter, r *http.Request
 	price, ok := h.sessionPrices(r.Context(), session)[session.Pair]
 	session.Stats = computeSessionStats(session, session.Balances, price, ok)
 	session.Events = sessionEventsForDisplay(session)
+	for i := range session.Orders {
+		signalAt := signalTimeOf(session.Orders[i], session.Timeframe)
+		session.Orders[i].SignalAt = &signalAt
+	}
 	fillStrategyParams(session)
 
 	writeJSON(w, http.StatusOK, session)
@@ -218,12 +227,22 @@ func normalizeStartRequest(req *StartSignalRequest) error {
 	req.Timeframe = strings.TrimSpace(req.Timeframe)
 	req.Strategy = strings.TrimSpace(req.Strategy)
 	req.InitialAsset = strings.ToUpper(strings.TrimSpace(req.InitialAsset))
+	if fixed := fixedTimeframe(req.Strategy); fixed != "" {
+		req.Timeframe = fixed
+	}
 
 	if req.Pair == "" || req.Timeframe == "" || req.Strategy == "" || req.InitialAsset == "" || req.InitialAmount <= 0 {
 		return errors.New("missing required fields")
 	}
-	if asset, _ := exchange.SplitAssetQuote(req.Pair); asset == "" {
+	asset, quote := exchange.SplitAssetQuote(req.Pair)
+	if asset == "" {
 		return fmt.Errorf("unsupported pair %q", req.Pair)
+	}
+	if req.InitialAsset != asset && req.InitialAsset != quote {
+		return fmt.Errorf("initial_asset must be %s or %s", asset, quote)
+	}
+	if minValue := exchange.MinOrderValue(quote); req.InitialAsset == quote && req.InitialAmount < minValue {
+		return fmt.Errorf("initial_amount must be at least %g %s", minValue, quote)
 	}
 	if _, ok := timeframeDuration(req.Timeframe); !ok {
 		return fmt.Errorf("invalid timeframe %q", req.Timeframe)
@@ -232,6 +251,17 @@ func normalizeStartRequest(req *StartSignalRequest) error {
 		return fmt.Errorf("unknown strategy %q", req.Strategy)
 	}
 
+	if err := normalizeSessionRisk(req); err != nil {
+		return err
+	}
+
+	if req.Strategy == "fibonacci" {
+		if err := normalizeFib(&req.FibPivot, &req.FibLevel); err != nil {
+			return err
+		}
+	} else {
+		req.FibPivot, req.FibLevel = 0, 0
+	}
 	if req.Strategy != "emacross" {
 		req.FastPeriod, req.SlowPeriod = 0, 0
 		return nil
@@ -244,6 +274,31 @@ func normalizeStartRequest(req *StartSignalRequest) error {
 	}
 	if req.FastPeriod >= req.SlowPeriod {
 		return errors.New("fast_period must be less than slow_period")
+	}
+	return nil
+}
+
+// maxTakeProfitPct only catches typing mistakes.
+const maxTakeProfitPct = 1000.0
+
+// normalizeSessionRisk validates the fee and the protective exits.
+func normalizeSessionRisk(req *StartSignalRequest) error {
+	if req.FeePct == nil {
+		fee := defaultFeePct
+		req.FeePct = &fee
+	}
+	if *req.FeePct < 0 || *req.FeePct > maxFeePct {
+		return fmt.Errorf("fee_pct must be between 0 and %g", maxFeePct)
+	}
+	if req.StopLossPct < 0 || req.StopLossPct >= 100 {
+		return errors.New("stop_loss_pct must be between 0 and 100")
+	}
+	if req.TakeProfitPct < 0 || req.TakeProfitPct > maxTakeProfitPct {
+		return fmt.Errorf("take_profit_pct must be between 0 and %g", maxTakeProfitPct)
+	}
+	// Their OCO orders lock the position, so a second exit could not sell it.
+	if (req.StopLossPct > 0 || req.TakeProfitPct > 0) && (req.Strategy == "fibonacci" || req.Strategy == "ocosell") {
+		return fmt.Errorf("%s sets its own stop-loss and take-profit", req.Strategy)
 	}
 	return nil
 }

@@ -53,7 +53,7 @@ func TestFormatOrderAlert(t *testing.T) {
 	})
 	for _, want := range []string{
 		"BUY SIGNAL · BTCUSDT", "65000.5 USDT", "0.01538 BTC", "999.71 USDT",
-		"emacross (8/21) · 1h", "<code>01234567</code>", "2026-10-22 09:30:00 UTC",
+		"emacross (8/21) · 1h", "<code>01234567</code>", "2026-10-22 10:30:00 UTC",
 		"no real order was placed",
 	} {
 		require.Contains(t, buy, want)

@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Activity, Bell, Play, Settings2 } from 'lucide-react';
+import { Activity, Bell, Play, Settings2, ShieldCheck } from 'lucide-react';
 import { getErrorMessage } from '@/api/client';
 import { marketApi } from '@/api/market';
 import { settingsApi } from '@/api/settings';
@@ -13,8 +13,8 @@ import { PageHeader } from '@/components/layout/PageHeader';
 import { PairSelect } from '@/components/market/PairSelect';
 import { TimeframeSelect } from '@/components/market/TimeframeSelect';
 import { REALTIME_TIMEFRAME_OPTIONS } from '@/components/market/timeframes';
-import { StrategyFields } from '@/components/strategy/StrategyFields';
-import { REALTIME_STRATEGIES } from '@/components/strategy/strategies';
+import { StrategyFields, type StrategyValues } from '@/components/strategy/StrategyFields';
+import { REALTIME_STRATEGIES, getStrategy } from '@/components/strategy/strategies';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -22,7 +22,7 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { useAsync } from '@/hooks/useAsync';
-import { splitPair } from '@/lib/pairs';
+import { minOrderValue, splitPair } from '@/lib/pairs';
 
 const DEFAULT_FORM: StartSignalRequest = {
   pair: 'BTCUSDT',
@@ -32,6 +32,11 @@ const DEFAULT_FORM: StartSignalRequest = {
   initial_amount: 1000,
   fast_period: 8,
   slow_period: 21,
+  fib_pivot: 5,
+  fib_level: 0.618,
+  fee_pct: 0.1,
+  stop_loss_pct: 0,
+  take_profit_pct: 0,
 };
 
 export function SignalSetupPage() {
@@ -57,6 +62,14 @@ export function SignalSetupPage() {
 
   const update = (patch: Partial<StartSignalRequest>) => setForm((prev) => ({ ...prev, ...patch }));
 
+  const strategy = getStrategy(form.strategy);
+
+  const handleStrategyChange = (patch: Partial<StrategyValues>) => {
+    const next = patch.strategy ? getStrategy(patch.strategy) : undefined;
+    const timeframe = next?.fixedTimeframe ?? next?.recommendedTimeframe;
+    update({ ...patch, ...(timeframe ? { timeframe } : {}) });
+  };
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setSubmitting(true);
@@ -65,6 +78,7 @@ export function SignalSetupPage() {
       const session = await signalsApi.start({
         ...form,
         initial_asset: initialAsset,
+        ...(strategy?.ownExits ? { stop_loss_pct: 0, take_profit_pct: 0 } : {}),
         telegram_alerts: telegramAlerts,
       });
       navigate(`/realtime-signals/${session.id}`);
@@ -95,11 +109,16 @@ export function SignalSetupPage() {
                     onChange={(pair) => update({ pair, initial_asset: '' })}
                   />
                 </FormField>
-                <FormField label="Timeframe" htmlFor="timeframe">
+                <FormField
+                  label="Timeframe"
+                  htmlFor="timeframe"
+                  hint={strategy?.fixedTimeframe && 'Fixed by the selected strategy.'}
+                >
                   <TimeframeSelect
                     id="timeframe"
                     value={form.timeframe}
                     options={REALTIME_TIMEFRAME_OPTIONS}
+                    disabled={Boolean(strategy?.fixedTimeframe)}
                     onChange={(timeframe) => update({ timeframe })}
                   />
                 </FormField>
@@ -121,7 +140,7 @@ export function SignalSetupPage() {
                   <Input
                     id="initial_amount"
                     type="number"
-                    min={0}
+                    min={initialAsset === quote ? minOrderValue(quote) : 0}
                     step="any"
                     required
                     value={form.initial_amount}
@@ -131,7 +150,66 @@ export function SignalSetupPage() {
               </div>
             </FormSection>
 
-            <StrategyFields values={form} strategies={REALTIME_STRATEGIES} onChange={update} />
+            <StrategyFields values={form} strategies={REALTIME_STRATEGIES} onChange={handleStrategyChange} />
+
+            <FormSection icon={<ShieldCheck />} title="Fees & Risk">
+              <FormField
+                label="Trading Fee (%)"
+                htmlFor="fee_pct"
+                hint="Charged on every buy and sell. Binance spot: 0.1%."
+              >
+                <Input
+                  id="fee_pct"
+                  type="number"
+                  min={0}
+                  max={5}
+                  step="any"
+                  required
+                  value={form.fee_pct}
+                  onChange={(event) => update({ fee_pct: Number(event.target.value) })}
+                />
+              </FormField>
+              {strategy?.ownExits ? (
+                <p className="text-sm text-muted-foreground">
+                  {strategy.label} sets its own stop-loss and take-profit on every trade.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
+                  <FormField
+                    label="Stop-Loss (%)"
+                    htmlFor="stop_loss_pct"
+                    hint="Sells when the price falls this far below the average entry. 0 = off."
+                  >
+                    <Input
+                      id="stop_loss_pct"
+                      type="number"
+                      min={0}
+                      max={99}
+                      step="any"
+                      required
+                      value={form.stop_loss_pct}
+                      onChange={(event) => update({ stop_loss_pct: Number(event.target.value) })}
+                    />
+                  </FormField>
+                  <FormField
+                    label="Take-Profit (%)"
+                    htmlFor="take_profit_pct"
+                    hint="Sells when the price rises this far above the average entry. 0 = off."
+                  >
+                    <Input
+                      id="take_profit_pct"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      step="any"
+                      required
+                      value={form.take_profit_pct}
+                      onChange={(event) => update({ take_profit_pct: Number(event.target.value) })}
+                    />
+                  </FormField>
+                </div>
+              )}
+            </FormSection>
 
             <FormSection icon={<Bell />} title="Notifications">
               <div className="flex items-center justify-between gap-4">

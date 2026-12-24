@@ -1,6 +1,7 @@
-import { Activity, Calendar, Clock, DollarSign, SlidersHorizontal } from 'lucide-react';
+import { Activity, Calendar, Clock, DollarSign, Percent, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import type { SignalSession } from '@/api/types';
 import { getStrategy } from '@/components/strategy/strategies';
+import { formatNumber } from '@/lib/format';
 import { formatClientDateTime } from '@/lib/time';
 
 /** Session config as entered in the setup form (strategy, params, timeframe, capital) plus wallet balances. */
@@ -27,6 +28,19 @@ export function SessionMeta({ session }: { session: SignalSession }) {
           },
         ]
       : []),
+    ...(session.strategy === 'fibonacci'
+      ? [
+          {
+            icon: <SlidersHorizontal className="text-primary" />,
+            content: (
+              <>
+                Pivot: <strong>{session.fib_pivot}</strong> · Entry level:{' '}
+                <strong>{session.fib_level}</strong>
+              </>
+            ),
+          },
+        ]
+      : []),
     {
       icon: <Clock className="text-warning" />,
       content: (
@@ -43,6 +57,28 @@ export function SessionMeta({ session }: { session: SignalSession }) {
         </>
       ),
     },
+    {
+      icon: <Percent className="text-primary" />,
+      content: (
+        <>
+          Fee: <strong>{session.fee_pct ?? 0}%</strong>
+        </>
+      ),
+    },
+    ...(session.stop_loss_pct || session.take_profit_pct
+      ? [
+          {
+            icon: <ShieldCheck className="text-success" />,
+            content: (
+              <>
+                Stop-loss: <strong>{session.stop_loss_pct ? `${session.stop_loss_pct}%` : 'off'}</strong> ·
+                Take-profit:{' '}
+                <strong>{session.take_profit_pct ? `${session.take_profit_pct}%` : 'off'}</strong>
+              </>
+            ),
+          },
+        ]
+      : []),
     {
       icon: <Calendar className="text-blue-500" />,
       content: (
@@ -72,7 +108,8 @@ export function SessionMeta({ session }: { session: SignalSession }) {
               key={balance.asset}
               className="rounded bg-card px-2 py-1 text-xs font-medium tabular-nums shadow-sm"
             >
-              {balance.free.toFixed(4)} <span className="text-muted-foreground">{balance.asset}</span>
+              {formatNumber(balance.free + balance.lock, 6)}{' '}
+              <span className="text-muted-foreground">{balance.asset}</span>
             </span>
           ))}
         </div>

@@ -9,17 +9,19 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	exbinance "github.com/rodrigo-brito/ninjabot/exchange/binance"
 	"github.com/rodrigo-brito/ninjabot/plot"
 	serverws "github.com/rodrigo-brito/ninjabot/server/ws"
+	"github.com/rodrigo-brito/ninjabot/service"
 	"github.com/rodrigo-brito/ninjabot/storage"
 	"github.com/rodrigo-brito/ninjabot/tools/log"
 )
 
 // errExchangeUnavailable is returned by everything that needs live Binance
-// data when the server started without a Binance connection.
-var errExchangeUnavailable = errors.New("binance is unavailable: the server could not connect to it at startup, restart it once binance is reachable")
+// data while the server has no Binance connection.
+var errExchangeUnavailable = errors.New("binance is unavailable: the server keeps trying to connect to it")
 
 // Handler bundles all HTTP handler dependencies.
 type Handler struct {
@@ -27,8 +29,8 @@ type Handler struct {
 	running     bool
 	chart       *plot.Chart
 	summaryJSON json.RawMessage
-	// exc is nil when Binance was unreachable at startup.
-	exc       *exbinance.Binance
+	// exc holds nil until Binance is reachable; read it with exchange.
+	exc       atomic.Pointer[exbinance.Binance]
 	wsManager *serverws.MarketWebsocketManager
 	pairsData map[string]PairInfo
 	db        storage.Storage
@@ -45,13 +47,38 @@ func New(
 ) *Handler {
 	h := &Handler{
 		chart:     chart,
-		exc:       exc,
 		wsManager: wsManager,
 		pairsData: pairsData,
 		db:        db,
 	}
-	h.signalMgr = NewSignalManager(db, exc, wsManager)
+	h.exc.Store(exc)
+	h.signalMgr = NewSignalManager(db, h.feeder, wsManager)
+	h.signalMgr.ResumeInterrupted()
 	return h
+}
+
+// SetExchange connects a handler created while Binance was unreachable, and
+// resumes the sessions that were waiting for it.
+func (h *Handler) SetExchange(exc *exbinance.Binance, pairsData map[string]PairInfo) {
+	h.exc.Store(exc)
+	h.mu.Lock()
+	h.pairsData = pairsData
+	h.mu.Unlock()
+	h.signalMgr.ResumeInterrupted()
+}
+
+// exchange returns the Binance client, nil while it is unreachable.
+func (h *Handler) exchange() *exbinance.Binance {
+	return h.exc.Load()
+}
+
+// feeder is exchange for the signal manager. It never wraps a nil pointer in
+// the interface.
+func (h *Handler) feeder() service.Feeder {
+	if exc := h.exchange(); exc != nil {
+		return exc
+	}
+	return nil
 }
 
 // parsePairs splits a comma-separated pair string and normalises each entry.

@@ -106,7 +106,7 @@ export function BacktestResultPage() {
                 <PerformanceChart trades={stats.trades} />
               </SectionCard>
               <SectionCard title="Recent Trades">
-                <TradesTable trades={stats.trades} />
+                <TradesTable trades={stats.trades} quote={quote} />
               </SectionCard>
             </>
           )}

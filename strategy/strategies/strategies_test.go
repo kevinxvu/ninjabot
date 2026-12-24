@@ -329,6 +329,9 @@ func TestWarmupCoversIndicators(t *testing.T) {
 		{"ocosell", new(OCOSell), true},
 		{"trailingstop", NewTrailing([]string{testPair}), true},
 		{"turtle", new(Turtle), false},
+		{"supertrend", NewSupertrend(""), true},
+		{"rsipullback", NewRSIPullback(""), true},
+		{"squeeze", NewSqueeze(""), true},
 		{"fibonacci default", NewFibonacci(0, 0), false},
 		{"fibonacci long pivot", NewFibonacci(10, 0.5), false},
 	}
@@ -359,4 +362,75 @@ func TestWarmupCoversIndicators(t *testing.T) {
 			}
 		})
 	}
+}
+
+// swing returns n closes oscillating around the line from -> to.
+func swing(from, to, amplitude, period float64, n int) []float64 {
+	out := ramp(from, to, n)
+	for i := range out {
+		out[i] += amplitude * math.Sin(2*math.Pi*float64(i)/period)
+	}
+	return out
+}
+
+func TestSupertrend(t *testing.T) {
+	// Down, up (flip), a dip smaller than 3 ATRs, up again, then down (flip).
+	closes := join(ramp(200, 100, 120), ramp(101, 150, 50), ramp(149, 148, 2), ramp(149, 180, 30), ramp(179, 120, 60))
+	res := runStrategy(t, NewSupertrend("1h"), "1h", time.Hour, closes, 1000)
+
+	require.Equal(t, "BUY,SELL", res.sides(), "holds through the small dip")
+	buy, sell := res.orders[0], res.orders[1]
+	require.InDelta(t, 1000, buy.Price*buy.Quantity, 0.01, "buys with the whole quote balance")
+	require.Equal(t, buy.Quantity, sell.Quantity)
+	require.Less(t, buy.Price, 115.0, "enters early in the up-trend")
+	require.True(t, sell.Price > 165 && sell.Price < 180, "exits soon after the top, got %f", sell.Price)
+}
+
+func TestRSIPullback(t *testing.T) {
+	uptrend := swing(100, 200, 2, 12, 260)
+	dip := join(uptrend, ramp(198, 186, 10))
+
+	t.Run("buys the dip and sells the recovery", func(t *testing.T) {
+		res := runStrategy(t, NewRSIPullback("4h"), "4h", 4*time.Hour, join(dip, ramp(188, 230, 25)), 1000)
+		// The up-trend itself may trade; the last two orders are the dip.
+		require.GreaterOrEqual(t, len(res.orders), 2)
+		buy, sell := res.orders[len(res.orders)-2], res.orders[len(res.orders)-1]
+		require.Equal(t, model.SideTypeBuy, buy.Side)
+		require.Equal(t, model.SideTypeSell, sell.Side)
+		require.True(t, buy.UpdatedAt.After(seriesStart.Add(265*4*time.Hour)), "enters after the dip")
+		require.Greater(t, sell.Price, buy.Price)
+	})
+
+	t.Run("exits when the trend breaks", func(t *testing.T) {
+		res := runStrategy(t, NewRSIPullback("4h"), "4h", 4*time.Hour, join(dip, ramp(188, 196, 5), ramp(192, 120, 20)), 1000)
+		require.NotEmpty(t, res.orders)
+		last := res.orders[len(res.orders)-1]
+		require.Equal(t, model.SideTypeSell, last.Side)
+		require.Greater(t, last.Price, 140.0, "leaves near the EMA, not at the bottom")
+	})
+
+	t.Run("no trade below the 200 EMA", func(t *testing.T) {
+		res := runStrategy(t, NewRSIPullback("4h"), "4h", 4*time.Hour, swing(300, 100, 6, 24, 400), 1000)
+		require.Empty(t, res.orders)
+	})
+}
+
+func TestSqueeze(t *testing.T) {
+	wide := swing(100, 100, 8, 20, 150)
+
+	t.Run("buys the breakout after a squeeze", func(t *testing.T) {
+		closes := join(wide, swing(100, 100, 0.5, 20, 40), ramp(102, 140, 20), ramp(139, 110, 20))
+		res := runStrategy(t, NewSqueeze("4h"), "4h", 4*time.Hour, closes, 1000)
+
+		require.Equal(t, "BUY,SELL", res.sides())
+		require.Less(t, res.orders[0].Price, 106.0, "enters at the start of the move")
+		require.Greater(t, res.orders[1].Price, 120.0, "leaves below the middle band")
+	})
+
+	t.Run("no trade without a squeeze", func(t *testing.T) {
+		// The range never narrows, so the breakout is ignored.
+		closes := join(wide, swing(100, 100, 8, 20, 40), ramp(102, 140, 20), ramp(139, 110, 20))
+		res := runStrategy(t, NewSqueeze("4h"), "4h", 4*time.Hour, closes, 1000)
+		require.Empty(t, res.orders)
+	})
 }

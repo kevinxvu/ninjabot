@@ -277,8 +277,10 @@ func (f *Fibonacci) OnCandle(df *model.Dataframe, broker service.Broker) {
 	f.traded[df.Pair] = legStart
 	f.mu.Unlock()
 
-	fields["size"] = buy.Quantity
-	if _, err := broker.CreateOrderOCO(model.SideTypeSell, df.Pair, buy.Quantity, leg.high, stop, stop); err != nil {
+	// Only what the buy left after its fee can be sold.
+	size := buy.NetQuantity()
+	fields["size"] = size
+	if _, err := broker.CreateOrderOCO(model.SideTypeSell, df.Pair, size, leg.high, stop, stop); err != nil {
 		log.WithFields(fields).Error(err)
 	}
 }

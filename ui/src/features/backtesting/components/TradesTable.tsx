@@ -1,19 +1,38 @@
 import { OrderSideBadge } from '@/components/common/StatusBadge';
 import { Badge } from '@/components/ui/badge';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { formatNumber, formatPercent } from '@/lib/format';
+import { formatNumber, formatPercent, formatPrice } from '@/lib/format';
+import { quoteDecimals } from '@/lib/pairs';
 import { formatClientDateTime } from '@/lib/time';
 import type { TradeRecord } from '../stats';
 
 /** Most recent filled orders, newest first. */
-export function TradesTable({ trades, limit = 50 }: { trades: TradeRecord[]; limit?: number }) {
+export function TradesTable({
+  trades,
+  quote,
+  limit = 50,
+}: {
+  trades: TradeRecord[];
+  quote: string;
+  limit?: number;
+}) {
+  const decimals = quoteDecimals(quote);
   const recent = trades.slice(-limit).reverse();
 
   return (
     <Table>
       <TableHeader className="bg-muted/60">
         <TableRow>
-          {['Time', 'Side', 'Type', 'Price', 'Quantity', 'Value', 'Profit'].map((column) => (
+          {[
+            'Time',
+            'Side',
+            'Type',
+            `Price (${quote})`,
+            'Quantity',
+            `Value (${quote})`,
+            `Fee (${quote})`,
+            'Profit',
+          ].map((column) => (
             <TableHead key={column} className="label-style">
               {column}
             </TableHead>
@@ -30,9 +49,12 @@ export function TradesTable({ trades, limit = 50 }: { trades: TradeRecord[]; lim
               <OrderSideBadge side={trade.side} />
             </TableCell>
             <TableCell className="font-medium">{trade.type}</TableCell>
-            <TableCell>${formatNumber(trade.price, 2)}</TableCell>
+            <TableCell>{formatPrice(trade.price)}</TableCell>
             <TableCell>{formatNumber(trade.quantity, 6)}</TableCell>
-            <TableCell className="font-medium">${formatNumber(trade.price * trade.quantity, 2)}</TableCell>
+            <TableCell className="font-medium">
+              {formatNumber(trade.price * trade.quantity, decimals)}
+            </TableCell>
+            <TableCell>{formatNumber(trade.fee ?? 0, decimals)}</TableCell>
             <TableCell>
               {trade.profit ? (
                 <Badge variant={trade.profit >= 0 ? 'success' : 'danger'} className="font-bold">

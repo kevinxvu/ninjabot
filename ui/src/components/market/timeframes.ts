@@ -19,3 +19,11 @@ export const TIMEFRAME_OPTIONS: TimeframeOption[] = [
 export const REALTIME_TIMEFRAME_OPTIONS = TIMEFRAME_OPTIONS.filter((option) =>
   ['1m', '15m', '1h', '4h', '1d'].includes(option.value),
 );
+
+/**
+ * Longest backtest history the setup form accepts. Intervals under an hour get
+ * less: the result page has to load and draw every candle.
+ */
+export function maxHistoryDays(timeframe: string): number {
+  return timeframe.endsWith('m') ? 365 : 1500;
+}

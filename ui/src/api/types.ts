@@ -14,6 +14,8 @@ export interface Order {
   quantity: number;
   /** Realized profit ratio; non-zero only for orders that reduced or closed a position. */
   profit?: number;
+  /** Trading fee valued in the quote asset. */
+  fee?: number;
   created_at?: Timestamp;
   updated_at?: Timestamp;
   session_id?: string;
@@ -114,6 +116,8 @@ export interface BacktestRequest {
   timeframe: string;
   days: number;
   initial_capital: number;
+  /** Trading fee per order in percent (0.1 = 0.1%). */
+  fee_pct: number;
   strategy: string;
   fast_period: number;
   slow_period: number;
@@ -156,6 +160,7 @@ export interface ReturnBucket {
 
 export interface BacktestSummary {
   strategy_info: string;
+  /** Quote asset of the pairs; every amount below is in it. */
   base_coin: string;
   initial_capital: number;
   final_portfolio: number;
@@ -167,12 +172,14 @@ export interface BacktestSummary {
   total_losses: number;
   total_profit: number;
   total_volume: number;
+  total_fees: number;
   win_rate: number;
   avg_payoff: number;
   avg_profit_factor: number;
   avg_sqn: number;
   pairs: PairStat[];
   return_buckets: ReturnBucket[] | null;
+  /** `value_usdt` holds the value in `base_coin` here. */
   final_assets: AssetBalance[] | null;
   base_balance: number;
 }

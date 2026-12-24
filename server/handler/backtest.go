@@ -28,6 +28,15 @@ import (
 // HTTP request so a client disconnect does not abort it halfway.
 const backtestTimeout = 30 * time.Minute
 
+const (
+	// defaultFeePct is Binance's standard spot fee, in percent.
+	defaultFeePct = 0.1
+	maxFeePct     = 5.0
+	// minInitialCapital is the smallest order the strategies place, in units of
+	// the quote asset. With less capital a run would silently never trade.
+	minInitialCapital = 10
+)
+
 // HandleBacktest receives POST /api/backtest, downloads historical data,
 // runs the simulation, and returns the list of pairs to redirect to.
 func (h *Handler) HandleBacktest(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +56,11 @@ func (h *Handler) HandleBacktest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, backtestResponse{Error: "at least one pair is required"})
 		return
 	}
+	quote, err := commonQuote(pairs)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, backtestResponse{Error: err.Error()})
+		return
+	}
 
 	if req.Strategy == "" {
 		req.Strategy = "emacross"
@@ -58,6 +72,10 @@ func (h *Handler) HandleBacktest(w http.ResponseWriter, r *http.Request) {
 		req.Timeframe = "1d"
 	case "trailingstop", "turtle", "fibonacci":
 		req.Timeframe = "4h"
+	case "supertrend", "rsipullback", "squeeze":
+		if req.Timeframe == "" {
+			req.Timeframe = "4h"
+		}
 	default: // emacross
 		if req.Timeframe == "" {
 			req.Timeframe = "1h"
@@ -69,6 +87,18 @@ func (h *Handler) HandleBacktest(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.InitialCapital <= 0 {
 		req.InitialCapital = 10_000
+	}
+	if req.InitialCapital < minInitialCapital {
+		writeJSON(w, http.StatusBadRequest, backtestResponse{Error: fmt.Sprintf("initial_capital must be at least %d %s", minInitialCapital, quote)})
+		return
+	}
+	if req.FeePct == nil {
+		fee := defaultFeePct
+		req.FeePct = &fee
+	}
+	if *req.FeePct < 0 || *req.FeePct > maxFeePct {
+		writeJSON(w, http.StatusBadRequest, backtestResponse{Error: fmt.Sprintf("fee_pct must be between 0 and %g", maxFeePct)})
+		return
 	}
 
 	// Validate EMA parameters if strategy is emacross
@@ -146,7 +176,7 @@ func (h *Handler) HandleBacktest(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), backtestTimeout)
 	defer cancel()
 
-	if err := h.runBacktest(ctx, req, pairs, strat); err != nil {
+	if err := h.runBacktest(ctx, req, pairs, quote, strat); err != nil {
 		h.chart.Reset()
 		writeJSON(w, http.StatusInternalServerError, backtestResponse{Error: err.Error()})
 		return
@@ -155,7 +185,24 @@ func (h *Handler) HandleBacktest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, backtestResponse{Pairs: pairs})
 }
 
-func (h *Handler) runBacktest(ctx context.Context, req backtestRequest, pairs []string, strat strategy.Strategy) error {
+// commonQuote returns the quote asset shared by the pairs. The backtest wallet
+// holds a single quote asset, so pairs with different ones cannot run together.
+func commonQuote(pairs []string) (string, error) {
+	var common string
+	for _, pair := range pairs {
+		_, quote := exchange.SplitAssetQuote(pair)
+		if quote == "" {
+			return "", fmt.Errorf("unsupported pair %q", pair)
+		}
+		if common != "" && quote != common {
+			return "", fmt.Errorf("all pairs must have the same quote asset, got %s and %s", common, quote)
+		}
+		common = quote
+	}
+	return common, nil
+}
+
+func (h *Handler) runBacktest(ctx context.Context, req backtestRequest, pairs []string, quote string, strat strategy.Strategy) error {
 	// Create a temp directory to hold downloaded CSV files.
 	tmpDir, err := os.MkdirTemp("", "ninjabot-backtest-*")
 	if err != nil {
@@ -201,8 +248,9 @@ func (h *Handler) runBacktest(ctx context.Context, req backtestRequest, pairs []
 
 	wallet := expaperwallet.NewPaperWallet(
 		ctx,
-		"USDT",
-		expaperwallet.WithPaperAsset("USDT", req.InitialCapital),
+		quote,
+		expaperwallet.WithPaperAsset(quote, req.InitialCapital),
+		expaperwallet.WithPaperFee(*req.FeePct/100, *req.FeePct/100),
 		expaperwallet.WithDataFeed(csvFeed),
 	)
 
@@ -236,7 +284,7 @@ func (h *Handler) runBacktest(ctx context.Context, req backtestRequest, pairs []
 	bot.Summary()
 
 	// Compute and store structured summary for /api/summary.
-	summary, err := computeSummary(bot, wallet, req, pairs)
+	summary, err := computeSummary(bot, wallet, req, pairs, quote)
 	if err != nil {
 		return err
 	}
@@ -260,6 +308,12 @@ func newBacktestStrategy(req backtestRequest, pairs []string) strategy.Strategy 
 		return strategies.NewDCA(req.Timeframe, req.DCAInterval, req.DCABuyAmount)
 	case "fibonacci":
 		return strategies.NewFibonacci(req.FibPivot, req.FibLevel)
+	case "supertrend":
+		return strategies.NewSupertrend(req.Timeframe)
+	case "rsipullback":
+		return strategies.NewRSIPullback(req.Timeframe)
+	case "squeeze":
+		return strategies.NewSqueeze(req.Timeframe)
 	default:
 		return strategies.NewCrossEMA(req.Timeframe, req.FastPeriod, req.SlowPeriod)
 	}
@@ -355,8 +409,13 @@ func computeHistogram(returns []float64, numBuckets int) []returnBucket {
 	return buckets
 }
 
+// roundQuote keeps 8 decimals: 2 would hide profits quoted in BTC or ETH.
+func roundQuote(v float64) float64 {
+	return math.Round(v*1e8) / 1e8
+}
+
 // computeSummary builds the full structured summary from the bot results and wallet.
-func computeSummary(bot *ninjabot.NinjaBot, wallet *expaperwallet.PaperWallet, req backtestRequest, pairs []string) (json.RawMessage, error) {
+func computeSummary(bot *ninjabot.NinjaBot, wallet *expaperwallet.PaperWallet, req backtestRequest, pairs []string, quote string) (json.RawMessage, error) {
 	ctrl := bot.Controller()
 	equityValues := wallet.EquityValues()
 
@@ -451,7 +510,7 @@ func computeSummary(bot *ninjabot.NinjaBot, wallet *expaperwallet.PaperWallet, r
 		avgSQN = totalSQN / float64(len(ctrl.Results))
 	}
 
-	// Final asset balances: last value from AssetValues (value in USDT)
+	// Final asset balances: last value from AssetValues (value in the quote asset)
 	finalAssets := make([]assetBalance, 0, len(pairs))
 	totalAssetValue := 0.0
 	for _, pair := range pairs {
@@ -479,6 +538,12 @@ func computeSummary(bot *ninjabot.NinjaBot, wallet *expaperwallet.PaperWallet, r
 		strategyTitle = "DCA (Dollar Cost Averaging)"
 	case "fibonacci":
 		strategyTitle = "Fibonacci Pullback"
+	case "supertrend":
+		strategyTitle = "Supertrend (10, 3)"
+	case "rsipullback":
+		strategyTitle = "RSI Pullback"
+	case "squeeze":
+		strategyTitle = "Bollinger Squeeze"
 	}
 
 	strategyInfo := fmt.Sprintf("%s │ Timeframe: %s │ History: %d days", strategyTitle, req.Timeframe, req.Days)
@@ -491,24 +556,22 @@ func computeSummary(bot *ninjabot.NinjaBot, wallet *expaperwallet.PaperWallet, r
 		strategyInfo = fmt.Sprintf("%s (Pivot=%d, Entry=%g) │ Timeframe: %s │ History: %d days", strategyTitle, req.FibPivot, req.FibLevel, req.Timeframe, req.Days)
 	}
 
-	baseCoin := "USDT"
-	if len(pairs) > 0 {
-		_, baseCoin = exchange.SplitAssetQuote(pairs[0])
-	}
+	strategyInfo += fmt.Sprintf(" │ Fee: %g%%", *req.FeePct)
 
 	data := summaryStat{
 		StrategyInfo:    strategyInfo,
-		BaseCoin:        baseCoin,
-		InitialCapital:  math.Round(initialCapital*100) / 100,
-		FinalPortfolio:  math.Round(finalPortfolio*100) / 100,
-		GrossProfit:     math.Round(grossProfit*100) / 100,
+		BaseCoin:        quote,
+		InitialCapital:  roundQuote(initialCapital),
+		FinalPortfolio:  roundQuote(finalPortfolio),
+		GrossProfit:     roundQuote(grossProfit),
 		GrossProfitPct:  math.Round(grossProfitPct*100) / 100,
 		MaxDrawdownPct:  math.Round(maxDD*10000) / 100,
 		TotalTrades:     totalTrades,
 		TotalWins:       totalWins,
 		TotalLosses:     totalLosses,
-		TotalProfit:     math.Round(totalProfit*100) / 100,
-		TotalVolume:     math.Round(totalVolume*100) / 100,
+		TotalProfit:     roundQuote(totalProfit),
+		TotalVolume:     roundQuote(totalVolume),
+		TotalFees:       roundQuote(wallet.FeesPaid()),
 		WinRate:         math.Round(winRate*10) / 10,
 		AvgPayoff:       math.Round(avgPayoff*1000) / 1000,
 		AvgProfitFactor: math.Round(avgPF*1000) / 1000,
@@ -516,11 +579,8 @@ func computeSummary(bot *ninjabot.NinjaBot, wallet *expaperwallet.PaperWallet, r
 		Pairs:           pairStats,
 		ReturnBuckets:   computeHistogram(allReturns, 15),
 		FinalAssets:     finalAssets,
-		BaseBalance:     math.Round(baseBalance*100) / 100,
+		BaseBalance:     roundQuote(baseBalance),
 	}
-
-	// Always override baseCoin to USDT for correct summary display
-	data.BaseCoin = "USDT"
 
 	b, err := json.Marshal(data)
 	if err != nil {

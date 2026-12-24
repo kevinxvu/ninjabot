@@ -93,6 +93,11 @@ func (h *Handler) lastQuotes(ctx context.Context, pairs []string) (map[string]fl
 }
 
 func (h *Handler) HandleMarketTickers(w http.ResponseWriter, r *http.Request) {
+	if h.exc == nil {
+		writeError(w, errorStatus(errExchangeUnavailable), errExchangeUnavailable.Error())
+		return
+	}
+
 	pairs := parsePairs(r.URL.Query().Get("pairs"))
 	if len(pairs) == 0 {
 		pairs = defaultTickerPairs
@@ -114,6 +119,11 @@ func (h *Handler) HandleMarketTickers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleMarketCandles(w http.ResponseWriter, r *http.Request) {
+	if h.exc == nil {
+		writeError(w, errorStatus(errExchangeUnavailable), errExchangeUnavailable.Error())
+		return
+	}
+
 	query := r.URL.Query()
 
 	pair := "BTCUSDT"
@@ -152,6 +162,11 @@ func (h *Handler) HandleMarketCandles(w http.ResponseWriter, r *http.Request) {
 // HandleMarketPortfolio values the Binance account in USDT. It answers 503
 // when the account cannot be read (missing or invalid API key).
 func (h *Handler) HandleMarketPortfolio(w http.ResponseWriter, r *http.Request) {
+	if h.exc == nil {
+		writeError(w, errorStatus(errExchangeUnavailable), errExchangeUnavailable.Error())
+		return
+	}
+
 	acc, err := h.exc.Account()
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, fmt.Sprintf("binance account unavailable: %v", err))

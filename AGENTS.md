@@ -97,7 +97,7 @@ server/
 ui/                       React app (see "Frontend" below); ui.go embeds dist/
 ninjabot.go, types.go     NinjaBot struct, NewBot, Run, options (WithBacktest, WithStorage, ...)
 strategy/                 Strategy interface + controller
-strategy/strategies/      Built-in strategies: emacross, dca, ocosell, trailingstop, turtle, fibonacci; register.go
+strategy/strategies/      Built-in strategies: emacross, dca, ocosell, trailingstop, turtle, fibonacci, supertrend, rsipullback, squeeze; register.go
 internal/registry/        Name → strategy factory registry (used by realtime signals)
 exchange/                 binance/ (spot, futures), feed/ (CSVFeed), paperwallet/, pairs.json + pairs.go
 indicator/                go-talib wrappers + Supertrend
@@ -136,6 +136,9 @@ docs/backtest-flow.md     Detailed backtest flow walkthrough (Vietnamese)
 | `DELETE /api/realtime-signals/:id` | Delete session |
 | `GET /ws/market` | WebSocket. Server → client messages: `TICKER {pair, price}`, `CANDLE {pair, data: model.Candle}`, `ORDER {session_id, data}`, `ERROR`. Client → server: `{action: "SUBSCRIBE_CANDLE", pair, timeframe}` |
 
+When Binance is unreachable at startup the server still runs: market endpoints and starting, resuming or charting
+sessions answer 503 (`errExchangeUnavailable`). `h.exc` and `SignalManager.exchange` are nil then, so check them first.
+
 All handlers are wrapped with `serverhandler.Middleware` (panic recovery + request log).
 Every API error is JSON `{"error": "..."}` written with `writeError`; map domain errors with `errorStatus`
 (`storage.ErrNotFound` → 404, `ErrSessionBusy` → 409). Unknown `/api/` paths return a JSON 404.
@@ -144,7 +147,7 @@ JSON casing differs by source. `plot` candles use lowercase keys (`time`, `open`
 
 ### Backtest flow
 
-`HandleBacktest` runs on a context detached from the request (30 min cap; the UI uses a matching axios timeout) and normalises the request: strategy-forced timeframes (`dca`/`ocosell` → 1d, `trailingstop`/`turtle`/`fibonacci` → 4h), defaults, and per-strategy parameter validation (`fast < slow` for `emacross`; `fib_pivot` 2–10 and `fib_level` 0.5 or 0.618 for `fibonacci`). `runBacktest` then:
+`HandleBacktest` runs on a context detached from the request (30 min cap; the UI uses a matching axios timeout) and normalises the request: strategy-forced timeframes (`dca`/`ocosell` → 1d, `trailingstop`/`turtle`/`fibonacci` → 4h; the others accept any), defaults, and per-strategy parameter validation (`fast < slow` for `emacross`; `fib_pivot` 2–10 and `fib_level` 0.5 or 0.618 for `fibonacci`). `runBacktest` then:
 1. Downloads klines per pair into a temp dir (`download.Downloader`, public Binance API).
 2. Builds `exfeed.CSVFeed`, an in-memory BuntDB store and a `PaperWallet`.
 3. Resets the **shared** `plot.Chart` (`Reset`, `SetStrategy`, `SetPaperWallet`).
@@ -156,15 +159,20 @@ Strategies draw on the backtest price chart by returning `strategy.ChartIndicato
 
 Backtest details that matter for correctness:
 - A `HighFrequencyStrategy` (the trailing stop) acts in `OnPartialCandle`, which only fires on resampled data, so `backtestSourceTimeframe` downloads 1h candles and `CSVFeed` groups them into the strategy timeframe.
-- `checkHistoryLength` rejects (400) a history shorter than the strategy's `WarmupPeriod` + 10 candles, so a run never ends with zero trades just for lack of data. `WarmupPeriod` must cover every indicator's lookback (plus one candle for crossovers); `TestWarmupCoversIndicators` enforces it. The UI's per-strategy `recommendedDays` (in `strategies.ts`) only sets the form default.
+- `checkHistoryLength` rejects (400) a history shorter than the strategy's `WarmupPeriod` + 10 candles, so a run never ends with zero trades just for lack of data. `WarmupPeriod` must cover every indicator's lookback (plus one candle for crossovers); `TestWarmupCoversIndicators` enforces it. The UI's per-strategy `recommendedDays` and `recommendedTimeframe` (in `strategies.ts`) only set the form defaults, and `maxHistoryDays` (`components/market/timeframes.ts`) caps the form at 1500 days (365 under 1h); set `recommendedTimeframe` for every strategy without a `fixedTimeframe`.
 - In backtest mode the order controller's wall-clock ticker is not started; `backtestCandles` calls `Controller.UpdateOrders()` after each candle that had pending orders, so limit/OCO fills are settled in simulated time.
+
+- Fees: `fee_pct` (percent, default 0.1) is charged by `PaperWallet` (`WithPaperFee`) on every fill. As on Binance spot, a buy pays it from the asset it receives, so strategies must sell `order.NetQuantity()`, not `Quantity`. `order.Controller` profits are net of fees, so realized profits plus open positions add up to the wallet's gain. Realtime sessions charge no fee.
+- The wallet holds the pairs' quote asset (e.g. BTC for ETHBTC): all pairs of a run must share it, and every amount of the summary (`base_coin`) is in it. `initial_capital` must be at least 10 units, the smallest order the strategies place.
+- When one candle reaches both legs of an OCO, `PaperWallet` fills the stop-loss (the order inside a candle is unknown), unless the candle opened at or above the take profit.
+- `order.Feed` delivers orders in publish order; `Run` drains it before a backtest returns. Never publish from a goroutine, or a late NEW overwrites a FILLED.
 
 Because the chart and summary are global server state, only the latest backtest is viewable.
 
 After a run the result page shows, from `/api/data` and `/api/summary`: KPI cards (initial capital, final
-portfolio, gross profit, win rate, payoff, profit factor, SQN, max drawdown, volume), a per-pair table, 95%
+portfolio, gross profit, win rate, payoff, profit factor, SQN, max drawdown, volume, fees), a per-pair table, 95%
 bootstrap confidence intervals (return, payoff, profit factor), a 15-bucket return histogram, the final wallet in
-USDT, and the price/equity/performance charts. Portfolio-level metrics (return, max drawdown, Sharpe) describe
+the quote asset, and the price/equity/performance charts. Portfolio-level metrics (return, max drawdown, Sharpe) describe
 the whole wallet across all pairs.
 
 See `docs/backtest-flow.md` for a step-by-step walkthrough.

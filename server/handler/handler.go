@@ -17,17 +17,22 @@ import (
 	"github.com/rodrigo-brito/ninjabot/tools/log"
 )
 
+// errExchangeUnavailable is returned by everything that needs live Binance
+// data when the server started without a Binance connection.
+var errExchangeUnavailable = errors.New("binance is unavailable: the server could not connect to it at startup, restart it once binance is reachable")
+
 // Handler bundles all HTTP handler dependencies.
 type Handler struct {
 	mu          sync.Mutex
 	running     bool
 	chart       *plot.Chart
 	summaryJSON json.RawMessage
-	exc         *exbinance.Binance
-	wsManager   *serverws.MarketWebsocketManager
-	pairsData   map[string]PairInfo
-	db          storage.Storage
-	signalMgr   *SignalManager
+	// exc is nil when Binance was unreachable at startup.
+	exc       *exbinance.Binance
+	wsManager *serverws.MarketWebsocketManager
+	pairsData map[string]PairInfo
+	db        storage.Storage
+	signalMgr *SignalManager
 }
 
 // New creates a Handler with all its dependencies.
@@ -83,6 +88,8 @@ func errorStatus(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, ErrSessionBusy):
 		return http.StatusConflict
+	case errors.Is(err, errExchangeUnavailable):
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}

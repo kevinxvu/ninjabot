@@ -22,7 +22,11 @@ type Server struct {
 }
 
 func NewServer(chart *plot.Chart, cfg Config) (*Server, error) {
-	exc, _ := exbinance.NewBinance(context.Background(), exbinance.WithBinanceCredentials(cfg.APIKey, cfg.APISecret))
+	exc, err := exbinance.NewBinance(context.Background(), exbinance.WithBinanceCredentials(cfg.APIKey, cfg.APISecret))
+	if err != nil {
+		// Keep serving: endpoints that need Binance answer 503.
+		fmt.Printf("Warning: Could not connect to Binance: %v\n", err)
+	}
 	wsManager := serverws.NewMarketWebsocketManager()
 
 	defaultPairs := []string{"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"}
@@ -46,7 +50,7 @@ func NewServer(chart *plot.Chart, cfg Config) (*Server, error) {
 
 	dbStorage, err := storagesqlite.FromSQL(sqlite.Open(cfg.DBPath), &gorm.Config{})
 	if err != nil {
-		fmt.Printf("Warning: Could not initialize SQLite database: %v\n", err)
+		return nil, fmt.Errorf("open SQLite database %s: %w", cfg.DBPath, err)
 	}
 
 	h := serverhandler.New(chart, exc, wsManager, pairsData, dbStorage)

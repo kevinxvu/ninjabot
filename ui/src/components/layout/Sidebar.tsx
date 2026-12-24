@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { NavLink, useLocation } from 'react-router-dom';
+import { NavLink, matchPath, useLocation } from 'react-router-dom';
 import { Menu } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/components/ui/sheet';
@@ -31,6 +31,8 @@ function Brand({ className, labelClassName }: { className?: string; labelClassNa
  * the full labelled sidebar from `lg`. Phones use {@link MobileHeader} instead.
  */
 export function Sidebar() {
+  const { pathname } = useLocation();
+
   return (
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-[72px] flex-col border-r border-sidebar-border bg-sidebar md:flex lg:w-64">
       <Brand className="justify-center p-5 lg:justify-start lg:p-6" labelClassName="hidden lg:inline" />
@@ -42,7 +44,12 @@ export function Sidebar() {
               <NavLink
                 to={path}
                 aria-label={label}
-                className={(state) => cn(linkClass(state), 'max-lg:justify-center')}
+                // A string, not NavLink's function form: TooltipTrigger's asChild joins
+                // class names as text, which would break a function.
+                className={cn(
+                  linkClass({ isActive: !!matchPath({ path, end: false }, pathname) }),
+                  'max-lg:justify-center',
+                )}
               >
                 <Icon className="size-[18px] shrink-0" />
                 <span className="hidden lg:inline">{label}</span>

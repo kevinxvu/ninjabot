@@ -6,6 +6,8 @@ export interface StrategyDefinition {
   params: StrategyParams;
   /** Strategies tuned for one timeframe force it in the setup form. */
   fixedTimeframe?: string;
+  /** Preselected in the backtest form for strategies that accept any timeframe. */
+  recommendedTimeframe?: string;
   /** Short style label shown next to the name, e.g. "Trend following". */
   style: string;
   /** One-sentence explanation for tooltips and the setup form. */
@@ -29,6 +31,7 @@ export const STRATEGIES: StrategyDefinition[] = [
     value: 'emacross',
     label: 'EMA Crossover',
     params: 'ema',
+    recommendedTimeframe: '4h',
     style: 'Trend following',
     summary: 'Buys when a fast EMA crosses above a slow SMA and sells when it crosses back below.',
     entry: 'On a closed candle, the fast EMA crosses above the slow SMA while you hold at least 10 USDT.',
@@ -44,7 +47,7 @@ export const STRATEGIES: StrategyDefinition[] = [
     ],
     tip: 'Shorter periods (e.g. 5/13) react faster but give more false signals; longer ones (e.g. 20/50) trade less and lag more.',
     realtime: true,
-    recommendedDays: 60,
+    recommendedDays: 180,
   },
   {
     value: 'dca',
@@ -79,7 +82,7 @@ export const STRATEGIES: StrategyDefinition[] = [
     entry: 'On a daily close, Stochastic %K (8, 3, 3) crosses above %D.',
     exit: 'An OCO order: take profit at +10% or stop-loss at -5% from the entry price, whichever is hit first.',
     sizing:
-      'Up to 4,000 USDT per signal (the whole balance if less). A new signal can open another position.',
+      'Up to 4,000 of the quote asset (e.g. USDT) per signal, or the whole balance if less. A new signal can open another position.',
     bestFor: [
       'Markets swinging up and down in a range by 10% or more',
       'Fixed risk: every trade risks 5% to make 10% (2:1 reward/risk)',
@@ -88,7 +91,7 @@ export const STRATEGIES: StrategyDefinition[] = [
       'Strong down-trends: the -5% stop is hit again and again',
       'Very calm markets: neither level is reached for a long time',
     ],
-    tip: 'Each closed trade should show about +10% or -5%. Profit depends on win rate: above ~34% wins is profitable before fees.',
+    tip: 'Each closed trade should show about +10% or -5%, minus the fees. Profit depends on win rate: above ~34% wins is profitable before fees.',
     realtime: false,
     recommendedDays: 365,
   },
@@ -100,7 +103,7 @@ export const STRATEGIES: StrategyDefinition[] = [
     style: 'Trend following with stop',
     summary: 'Enters on an EMA 8 / SMA 21 cross and exits with a stop that follows the price up.',
     entry: 'On a closed 4h candle, EMA 8 crosses above SMA 21 while there is no open position.',
-    exit: 'The stop starts at the entry candle low and rises as the price rises (never down). It sells when the price touches it, checked inside the candle.',
+    exit: 'The stop starts at the entry candle low and rises only when the price makes a new high (never down). It sells when the price touches it, checked inside the candle.',
     sizing: 'Buys with the whole quote balance and sells the whole position.',
     bestFor: [
       'Strong trends: lets winners run while locking in gains',
@@ -160,6 +163,75 @@ export const STRATEGIES: StrategyDefinition[] = [
     realtime: false,
     recommendedDays: 180,
   },
+  {
+    value: 'supertrend',
+    label: 'Supertrend',
+    params: 'none',
+    recommendedTimeframe: '4h',
+    style: 'Trend following',
+    summary:
+      'Buys when the price closes above the Supertrend line and sells when it closes below. The line trails the price by 3 ATR, so it adapts to volatility.',
+    entry: 'On a closed candle, the close crosses above the Supertrend (10, 3) line with no open position.',
+    exit: 'A candle closes below the Supertrend line, which only moves up while the trend lasts.',
+    sizing: 'Buys with the whole quote balance and sells the whole position.',
+    bestFor: [
+      'Long trends with normal pullbacks: small dips do not trigger the exit',
+      'Coins whose volatility changes over time: the stop distance follows the ATR',
+    ],
+    avoidWhen: [
+      'Sideways markets: each flip buys high and sells low',
+      'You want a small fixed loss: 3 ATR can be far from the entry',
+    ],
+    tip: 'Works on any timeframe; start with 4h. The line is green while the strategy wants to hold and red while it stays out.',
+    realtime: false,
+    recommendedDays: 365,
+  },
+  {
+    value: 'rsipullback',
+    label: 'RSI Pullback',
+    params: 'none',
+    recommendedTimeframe: '4h',
+    style: 'Buy the dip in an up-trend',
+    summary: 'In an up-trend (above the 200 EMA), buys when RSI recovers from a dip and sells into strength.',
+    entry: 'On a closed candle above the 200 EMA, RSI 14 crosses back above 40, with no open position.',
+    exit: 'RSI 14 reaches 65 (dip recovered) or a candle closes below the 200 EMA (trend broken).',
+    sizing: 'Buys with the whole quote balance and sells the whole position.',
+    bestFor: [
+      'Steady up-trends with regular, shallow dips',
+      'Shorter trades than trend following: it does not wait for the trend to end',
+    ],
+    avoidWhen: [
+      'Down-trends: it stays out while the price is below the 200 EMA',
+      'Explosive rallies: RSI 65 is reached early and the rest of the move is missed',
+    ],
+    tip: 'Needs 201 candles before the first trade: about 34 days on 4h, 7 months on 1d. Closes below the EMA cause many small losses, so judge it by profit factor, not win rate.',
+    realtime: false,
+    recommendedDays: 365,
+  },
+  {
+    value: 'squeeze',
+    label: 'Bollinger Squeeze',
+    params: 'none',
+    recommendedTimeframe: '4h',
+    style: 'Volatility breakout',
+    summary:
+      'Waits for the Bollinger Bands to get unusually narrow, then buys the breakout above the upper band.',
+    entry:
+      'The Bollinger Bands (20, 2) were at their narrowest of the last 120 candles within the 10 candles before, and a candle closes above the upper band, with no open position.',
+    exit: 'A candle closes below the middle band (SMA 20).',
+    sizing: 'Buys with the whole quote balance and sells the whole position.',
+    bestFor: [
+      'Quiet consolidations that end in a strong move',
+      'Trading rarely: it stays in cash until volatility dries up',
+    ],
+    avoidWhen: [
+      'Markets that are always volatile: a squeeze seldom forms',
+      'Weak breakouts that fall straight back into the range',
+    ],
+    tip: 'Expect few trades. Use a long history (or a shorter timeframe) before judging the result.',
+    realtime: false,
+    recommendedDays: 365,
+  },
 ];
 
 /** Strategies the realtime signal engine can run. */
@@ -176,5 +248,8 @@ export const STRATEGY_PICKS: { situation: string; strategy: string }[] = [
   { situation: 'Range that may break out into a big move', strategy: 'turtle' },
   { situation: 'Price swinging up and down in a range', strategy: 'ocosell' },
   { situation: 'Up-trend with regular pullbacks', strategy: 'fibonacci' },
+  { situation: 'Long trend with changing volatility', strategy: 'supertrend' },
+  { situation: 'Steady up-trend with shallow dips', strategy: 'rsipullback' },
+  { situation: 'Quiet market that may explode upwards', strategy: 'squeeze' },
   { situation: 'Long-term buying, no market timing', strategy: 'dca' },
 ];

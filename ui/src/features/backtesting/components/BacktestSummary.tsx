@@ -14,6 +14,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { formatNumber, formatSignedPct, pnlTextClass } from '@/lib/format';
+import { quoteDecimals } from '@/lib/pairs';
 import { cn } from '@/lib/utils';
 
 /** Bordered sub-panel with a small uppercase title. */
@@ -31,6 +32,7 @@ const winRateClass = (pct: number) => (pct >= 50 ? 'text-success' : 'text-destru
 /** Aggregate result of the last backtest run across all pairs (from /api/summary). */
 export function BacktestSummary({ summary }: { summary: Summary }) {
   const base = summary.base_coin || 'USDT';
+  const money = (value: number) => `${formatNumber(value, quoteDecimals(base))} ${base}`;
   const grossClass = pnlTextClass(summary.gross_profit_pct);
 
   return (
@@ -49,18 +51,14 @@ export function BacktestSummary({ summary }: { summary: Summary }) {
       contentClassName="space-y-6"
     >
       <div className="grid grid-cols-1 gap-3 min-[480px]:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-        <StatCard label="Initial Capital" value={`${formatNumber(summary.initial_capital)} ${base}`} />
+        <StatCard label="Initial Capital" value={money(summary.initial_capital)} />
         <StatCard
           label="Final Portfolio"
-          value={`${formatNumber(summary.final_portfolio)} ${base}`}
+          value={money(summary.final_portfolio)}
           valueClassName={grossClass}
           hint={`${formatSignedPct(summary.gross_profit_pct)} gross return`}
         />
-        <StatCard
-          label="Gross Profit"
-          value={`${formatNumber(summary.gross_profit)} ${base}`}
-          valueClassName={grossClass}
-        />
+        <StatCard label="Gross Profit" value={money(summary.gross_profit)} valueClassName={grossClass} />
         <StatCard
           label="Win Rate"
           value={`${formatNumber(summary.win_rate, 1)}%`}
@@ -83,7 +81,8 @@ export function BacktestSummary({ summary }: { summary: Summary }) {
           value={`${formatNumber(summary.max_drawdown_pct, 2)}%`}
           valueClassName={summary.max_drawdown_pct < 0 ? 'text-destructive' : undefined}
         />
-        <StatCard label="Total Volume" value={`${formatNumber(summary.total_volume)} ${base}`} />
+        <StatCard label="Total Volume" value={money(summary.total_volume)} />
+        <StatCard label="Fees Paid" value={money(summary.total_fees)} hint="included in profit" />
       </div>
 
       <Panel title="Per-Pair Performance">
@@ -105,17 +104,17 @@ export function BacktestSummary({ summary }: { summary: Summary }) {
             items={[
               ...(summary.final_assets ?? []).map((asset) => ({
                 label: <span className="font-semibold text-foreground">{asset.asset}</span>,
-                value: `${formatNumber(asset.value_usdt)} USDT`,
+                value: money(asset.value_usdt),
                 valueClassName: 'font-normal',
               })),
               {
                 label: <span className="font-semibold text-foreground">{base}</span>,
-                value: `${formatNumber(summary.base_balance)} USDT`,
+                value: money(summary.base_balance),
                 valueClassName: 'font-normal',
               },
               {
                 label: <span className="font-bold text-foreground">Total Portfolio</span>,
-                value: `${formatNumber(summary.final_portfolio)} USDT`,
+                value: money(summary.final_portfolio),
                 valueClassName: cn('font-bold', grossClass),
               },
             ]}
@@ -124,11 +123,11 @@ export function BacktestSummary({ summary }: { summary: Summary }) {
         <Panel title="Risk & Returns">
           <KeyValueList
             items={[
-              { label: 'Start Portfolio', value: `${formatNumber(summary.initial_capital)} USDT` },
-              { label: 'Final Portfolio', value: `${formatNumber(summary.final_portfolio)} USDT` },
+              { label: 'Start Portfolio', value: money(summary.initial_capital) },
+              { label: 'Final Portfolio', value: money(summary.final_portfolio) },
               {
                 label: 'Gross Profit',
-                value: `${formatNumber(summary.gross_profit)} USDT (${formatSignedPct(summary.gross_profit_pct)})`,
+                value: `${money(summary.gross_profit)} (${formatSignedPct(summary.gross_profit_pct)})`,
                 valueClassName: grossClass,
               },
               {
@@ -136,7 +135,8 @@ export function BacktestSummary({ summary }: { summary: Summary }) {
                 value: `${formatNumber(summary.max_drawdown_pct, 2)}%`,
                 valueClassName: 'text-destructive',
               },
-              { label: 'Total Volume', value: `${formatNumber(summary.total_volume)} USDT` },
+              { label: 'Total Volume', value: money(summary.total_volume) },
+              { label: 'Fees Paid', value: money(summary.total_fees) },
             ]}
           />
         </Panel>
@@ -146,6 +146,7 @@ export function BacktestSummary({ summary }: { summary: Summary }) {
 }
 
 function PairPerformanceTable({ summary }: { summary: Summary }) {
+  const decimals = quoteDecimals(summary.base_coin);
   // DCA never closes positions, so win/loss metrics are replaced by entry price.
   const isDCA = summary.strategy_info?.toLowerCase().includes('dca');
   const columns = isDCA
@@ -166,8 +167,8 @@ function PairPerformanceTable({ summary }: { summary: Summary }) {
     isDCA ? (
       <>
         <TableCell>{row.avgPrice}</TableCell>
-        <TableCell className={pnlTextClass(row.profit)}>{formatNumber(row.profit)}</TableCell>
-        <TableCell>{formatNumber(row.volume)}</TableCell>
+        <TableCell className={pnlTextClass(row.profit)}>{formatNumber(row.profit, decimals)}</TableCell>
+        <TableCell>{formatNumber(row.volume, decimals)}</TableCell>
       </>
     ) : (
       <>
@@ -177,8 +178,8 @@ function PairPerformanceTable({ summary }: { summary: Summary }) {
         <TableCell>{formatNumber(row.payoff, 3)}</TableCell>
         <TableCell>{formatNumber(row.profitFactor, 3)}</TableCell>
         <TableCell>{formatNumber(row.sqn, 1)}</TableCell>
-        <TableCell className={pnlTextClass(row.profit)}>{formatNumber(row.profit)}</TableCell>
-        <TableCell>{formatNumber(row.volume)}</TableCell>
+        <TableCell className={pnlTextClass(row.profit)}>{formatNumber(row.profit, decimals)}</TableCell>
+        <TableCell>{formatNumber(row.volume, decimals)}</TableCell>
       </>
     );
 
@@ -209,7 +210,7 @@ function PairPerformanceTable({ summary }: { summary: Summary }) {
               sqn: pair.sqn,
               profit: pair.profit,
               volume: pair.volume,
-              avgPrice: formatNumber(pair.avg_entry_price, 4),
+              avgPrice: formatNumber(pair.avg_entry_price, Math.max(4, decimals)),
             })}
           </TableRow>
         ))}

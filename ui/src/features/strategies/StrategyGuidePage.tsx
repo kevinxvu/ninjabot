@@ -64,7 +64,9 @@ export function StrategyGuidePage() {
                       {strategy.label}
                     </Link>
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{strategy.fixedTimeframe ?? 'Any'}</TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {strategy.fixedTimeframe ?? `Any (${strategy.recommendedTimeframe} recommended)`}
+                  </TableCell>
                 </TableRow>
               );
             })}
@@ -98,7 +100,10 @@ function StrategyCard({ strategy, highlighted }: { strategy: StrategyDefinition;
           <div className="flex flex-wrap gap-2">
             <Badge variant="muted">{strategy.style}</Badge>
             <Badge variant="muted">
-              <Clock /> {strategy.fixedTimeframe ? `${strategy.fixedTimeframe} only` : 'Any timeframe'}
+              <Clock />{' '}
+              {strategy.fixedTimeframe
+                ? `${strategy.fixedTimeframe} only`
+                : `Any timeframe (${strategy.recommendedTimeframe} recommended)`}
             </Badge>
             <Badge variant="muted">
               <History /> Backtest {strategy.recommendedDays}+ days

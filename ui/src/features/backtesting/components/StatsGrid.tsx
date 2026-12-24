@@ -1,5 +1,6 @@
 import { StatCard } from '@/components/common/StatCard';
 import { formatNumber, formatPercent, trendOf } from '@/lib/format';
+import { quoteDecimals } from '@/lib/pairs';
 import type { BacktestStats } from '../stats';
 
 export function StatsGrid({ stats, quote }: { stats: BacktestStats; quote: string }) {
@@ -8,7 +9,7 @@ export function StatsGrid({ stats, quote }: { stats: BacktestStats; quote: strin
       <StatCard
         label="Portfolio Return"
         value={formatPercent(stats.totalReturn)}
-        hint={`${formatNumber(stats.finalEquity - stats.initialEquity, 2)} ${quote}`}
+        hint={`${formatNumber(stats.finalEquity - stats.initialEquity, quoteDecimals(quote))} ${quote}`}
         trend={trendOf(stats.totalReturn)}
       />
       <StatCard
@@ -34,7 +35,11 @@ export function StatsGrid({ stats, quote }: { stats: BacktestStats; quote: strin
         hint="Risk-adjusted return"
         trend={stats.sharpeRatio > 1 ? 'positive' : 'negative'}
       />
-      <StatCard label="Total Volume" value={formatNumber(stats.totalVolume, 0)} hint={quote} />
+      <StatCard
+        label="Total Volume"
+        value={formatNumber(stats.totalVolume, quoteDecimals(quote) > 2 ? 2 : 0)}
+        hint={quote}
+      />
     </div>
   );
 }

@@ -108,7 +108,7 @@ func TestController_updatePosition(t *testing.T) {
 		require.NoError(t, err)
 
 		// should execute previous order
-		wallet.OnCandle(model.Candle{Time: time.Now(), Pair: "BTCUSDT", High: 2000, Close: 2000})
+		wallet.OnCandle(model.Candle{Time: time.Now(), Pair: "BTCUSDT", High: 2000, Low: 2000, Close: 2000})
 		controller.updateOrders()
 
 		require.Nil(t, controller.position["BTCUSDT"])

@@ -51,3 +51,17 @@ func TestTrailingStop_Update(t *testing.T) {
 	require.True(t, ts.Update(stop+difference))
 	require.True(t, ts.Update(stop-difference))
 }
+
+func TestTrailingStop_ReboundKeepsStop(t *testing.T) {
+	ts := tools.NewTrailingStop()
+	ts.Start(100, 90)
+
+	// Swings below the peak must not raise the stop.
+	for _, price := range []float64{95, 99, 95, 99, 91} {
+		require.False(t, ts.Update(price), "price %v", price)
+	}
+	// A new peak raises it by the same distance: 105 -> 95.
+	require.False(t, ts.Update(105))
+	require.False(t, ts.Update(96))
+	require.True(t, ts.Update(95))
+}

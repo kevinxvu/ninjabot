@@ -144,16 +144,17 @@ func (c *Chart) equityValuesByPair(pair string) (asset []assetValue, quote []ass
 	assetValues := make([]assetValue, 0)
 	equityValues := make([]assetValue, 0)
 
-	if c.paperWallet != nil {
+	// Reset may swap the wallet while a request reads it.
+	if wallet := c.PaperWallet(); wallet != nil {
 		asset, _ := exchange.SplitAssetQuote(pair)
-		for _, value := range c.paperWallet.AssetValues(asset) {
+		for _, value := range wallet.AssetValues(asset) {
 			assetValues = append(assetValues, assetValue{
 				Time:  value.Time,
 				Value: value.Value,
 			})
 		}
 
-		for _, value := range c.paperWallet.EquityValues() {
+		for _, value := range wallet.EquityValues() {
 			equityValues = append(equityValues, assetValue{
 				Time:  value.Time,
 				Value: value.Value,
@@ -285,6 +286,9 @@ func (c *Chart) CandlesByPair(pair string) []Candle {
 }
 
 func (c *Chart) ShapesByPair(pair string) []Shape {
+	c.Lock()
+	defer c.Unlock()
+
 	shapes := make([]Shape, 0)
 	if c.ordersIDsByPair[pair] == nil {
 		return shapes
@@ -316,6 +320,9 @@ func (c *Chart) ShapesByPair(pair string) []Shape {
 }
 
 func (c *Chart) OrderStringByPair(pair string) [][]string {
+	c.Lock()
+	defer c.Unlock()
+
 	orders := make([][]string, 0)
 	if c.ordersIDsByPair[pair] == nil {
 		return orders

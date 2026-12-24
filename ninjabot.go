@@ -414,6 +414,8 @@ func (n *NinjaBot) Run(ctx context.Context) error {
 	// start processing new candles for production or backtesting environment
 	if n.backtest {
 		n.backtestCandles()
+		// Subscribers (e.g. the chart) must have every order when Run returns.
+		n.orderFeed.Close()
 	} else {
 		n.processCandles(ctx)
 	}

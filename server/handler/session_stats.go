@@ -20,6 +20,7 @@ func computeSessionStats(session *model.Session, balances []model.Balance, price
 			continue
 		}
 		stats.Trades++
+		stats.Fees += order.Fee
 		if order.Profit == 0 {
 			continue
 		}
@@ -98,7 +99,7 @@ func (h *Handler) sessionBalances(session *model.Session) []model.Balance {
 // sessionPrices returns the last price of each pair. Pairs whose quote fails
 // are missing from the result, so their stats only carry trade counts.
 func (h *Handler) sessionPrices(ctx context.Context, sessions ...*model.Session) map[string]float64 {
-	if h.exc == nil || len(sessions) == 0 {
+	if h.exchange() == nil || len(sessions) == 0 {
 		return map[string]float64{}
 	}
 

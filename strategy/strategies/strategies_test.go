@@ -434,3 +434,37 @@ func TestSqueeze(t *testing.T) {
 		require.Empty(t, res.orders)
 	})
 }
+
+// Small BTC balances must trade: 10 BTC is not a sensible minimum order.
+func TestCrossEMAMinimumOrderFollowsQuote(t *testing.T) {
+	const pair = "ETHBTC"
+	strat := NewCrossEMA("1h", 2, 3)
+	for _, tc := range []struct {
+		name   string
+		quote  float64
+		orders bool
+	}{{"tradable", 0.05, true}, {"dust", 0.00001, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			wallet := expaperwallet.NewPaperWallet(context.Background(), "BTC", expaperwallet.WithPaperAsset("BTC", tc.quote))
+			wallet.OnCandle(model.Candle{Pair: pair, Close: 0.05, Complete: true})
+			strat.OnCandle(&model.Dataframe{Pair: pair, Close: []float64{0.05}, Metadata: map[string]model.Series[float64]{
+				"ema2": {1, 3}, "sma3": {2, 2},
+			}}, wallet)
+
+			eth, _, err := wallet.Position(pair)
+			require.NoError(t, err)
+			require.Equal(t, tc.orders, eth > 0)
+		})
+	}
+}
+
+// A resumed session must not buy again the leg it already traded.
+func TestFibonacciRestoredBuySkipsLeg(t *testing.T) {
+	closes := join(ramp(60, 80, 190), ramp(79, 74, 6), ramp(75, 120, 20), ramp(119, 90, 8), ramp(91, 95, 4))
+	strat := NewFibonacci(0, 0)
+	strat.RestoreLastBuy(testPair, seriesStart.Add(time.Duration(len(closes))*4*time.Hour))
+	require.Empty(t, runStrategy(t, strat, "4h", 4*time.Hour, closes, 1000).orders)
+
+	fresh := runStrategy(t, NewFibonacci(0, 0), "4h", 4*time.Hour, closes, 1000)
+	require.Equal(t, "BUY", fresh.sides())
+}

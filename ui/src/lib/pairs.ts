@@ -12,6 +12,13 @@ export function quoteDecimals(quote: string) {
   return CRYPTO_QUOTES.includes(quote) ? 6 : 2;
 }
 
+/** Smallest order worth placing in a quote asset; mirrors exchange.MinOrderValue in Go. */
+export function minOrderValue(quote: string) {
+  if (quote === 'BTC') return 0.0001;
+  if (quote === 'ETH') return 0.005;
+  return 10;
+}
+
 /** Best-effort split of a Binance symbol into base/quote when the API has no info. */
 export function splitPair(pair: string) {
   const quote = QUOTE_ASSETS.find((asset) => pair.endsWith(asset) && pair !== asset) ?? 'USDT';

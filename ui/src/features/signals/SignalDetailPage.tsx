@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, Play, Square, Trash2 } from 'lucide-react';
+import { ArrowLeft, Download, Play, Square, Trash2 } from 'lucide-react';
 import { getErrorMessage } from '@/api/client';
 import { signalsApi } from '@/api/signals';
 import type { MarketCandle, MarketSocketMessage } from '@/api/types';
@@ -19,6 +19,7 @@ import { SessionMeta } from './components/SessionMeta';
 import { TelegramAlertToggle } from './components/TelegramAlertToggle';
 import { SessionStatsGrid } from './components/SessionStatsGrid';
 import { SignalHistory } from './components/SignalHistory';
+import { canStop } from './sessionLabels';
 import { liveSessionStats } from './sessionStats';
 import { useSessionActions } from './useSessionActions';
 
@@ -44,31 +45,41 @@ export function SignalDetailPage() {
   );
 
   const pair = session.data?.pair;
+  const timeframe = session.data?.timeframe;
   const running = session.data?.status === 'running';
 
   const handleSocketMessage = useCallback(
     (message: MarketSocketMessage) => {
       if (message.type === 'TICKER' && message.pair === pair) {
         setCurrentPrice(message.price);
-      } else if (message.type === 'CANDLE' && message.pair === pair) {
+      } else if (message.type === 'CANDLE' && message.pair === pair && message.timeframe === timeframe) {
         setRealtimeCandle(message.data);
+        // Tickers only cover the main pairs; the open candle's close is the last price of any pair.
+        setCurrentPrice(message.data.Close);
         // Refetch the chart only when a candle closes so backend indicators stay authoritative;
         // the session itself only changes when an order arrives.
         if (message.data.Complete) reloadChart();
       } else if (message.type === 'ORDER' && message.session_id === id) {
-        mutateSession((prev) => prev && { ...prev, orders: [message.data, ...(prev.orders ?? [])] });
+        mutateSession(
+          (prev) =>
+            prev && {
+              ...prev,
+              orders: [message.data, ...(prev.orders ?? []).filter((order) => order.id !== message.data.id)],
+            },
+        );
         refresh();
       }
     },
-    [pair, id, refresh, reloadChart, mutateSession],
+    [pair, timeframe, id, refresh, reloadChart, mutateSession],
   );
 
   // Stopped sessions don't need realtime price updates.
   useMarketSocket({
     pair,
-    timeframe: session.data?.timeframe,
+    timeframe,
     enabled: running,
     onMessage: handleSocketMessage,
+    onReconnect: refresh,
   });
 
   if (session.loading) return <LoadingState />;
@@ -106,7 +117,7 @@ export function SignalDetailPage() {
               onChange={(telegram_alerts) => mutateSession((prev) => prev && { ...prev, telegram_alerts })}
               onError={setAlertError}
             />
-            {running ? (
+            {canStop(data) ? (
               <Button
                 variant="outline"
                 className="text-warning hover:text-warning"
@@ -146,6 +157,13 @@ export function SignalDetailPage() {
         <SessionMeta session={data} />
       </PageHeader>
 
+      {data.error && (
+        <ErrorAlert
+          title={data.auto_resume ? 'Bot is down, retrying automatically' : 'Bot failed'}
+          message={data.error}
+          className="mb-6"
+        />
+      )}
       {actions.error && <ErrorAlert message={actions.error} className="mb-6" />}
       {alertError && <ErrorAlert message={alertError} className="mb-6" />}
 
@@ -185,6 +203,15 @@ export function SignalDetailPage() {
           title="Signal History"
           className="max-h-[480px] overflow-hidden sm:max-h-[600px]"
           contentClassName="overflow-y-auto"
+          action={
+            !!data.orders?.length && (
+              <Button asChild variant="outline" size="sm">
+                <a href={signalsApi.historyCsvUrl(data.id)} download>
+                  <Download /> CSV
+                </a>
+              </Button>
+            )
+          }
         >
           <SignalHistory events={data.events ?? []} orders={data.orders ?? []} />
         </SectionCard>

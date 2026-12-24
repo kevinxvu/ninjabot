@@ -97,6 +97,27 @@ func (a *SignalAlerter) SessionEvent(session *model.Session, eventType model.Ses
 	go a.sendSessionEvent(&snapshot, eventType, time.Now())
 }
 
+// SessionFailure reports in the background that a session's bot is down. Unlike
+// start and stop messages it does not depend on NotifySessionEvents: the user
+// would otherwise wait for signals that cannot come.
+func (a *SignalAlerter) SessionFailure(session *model.Session, retryIn time.Duration) {
+	if a == nil || !session.TelegramAlerts {
+		return
+	}
+	snapshot := *session
+	go a.sendSessionFailure(&snapshot, retryIn, time.Now())
+}
+
+func (a *SignalAlerter) sendSessionFailure(session *model.Session, retryIn time.Duration, at time.Time) {
+	settings, ok := a.activeSettings()
+	if !ok {
+		return
+	}
+	if err := a.send(settings, formatSessionFailureAlert(session, retryIn, at)); err != nil {
+		log.Errorf("telegram alerts: session %s failure: %v", session.ID, err)
+	}
+}
+
 func (a *SignalAlerter) sendSessionEvent(session *model.Session, eventType model.SessionEventType, at time.Time) {
 	settings, ok := a.activeSettings()
 	if !ok || !settings.NotifySessionEvents {
@@ -145,16 +166,22 @@ func formatOrderAlert(session *model.Session, order model.Order) string {
 	if order.Side == model.SideTypeSell {
 		icon, side = "🔴", "SELL"
 	}
-	when := order.UpdatedAt
-	if when.IsZero() {
-		when = order.CreatedAt
-	}
+	when := signalTimeOf(order, session.Timeframe)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s <b>%s SIGNAL · %s</b>\n\n", icon, side, esc(order.Pair))
 	fmt.Fprintf(&b, "<b>Price:</b> %s %s\n", formatAlertNumber(order.Price), esc(quote))
 	fmt.Fprintf(&b, "<b>Quantity:</b> %s %s\n", formatAlertNumber(order.Quantity), esc(asset))
 	fmt.Fprintf(&b, "<b>Value:</b> %s %s\n", strconv.FormatFloat(order.Price*order.Quantity, 'f', 2, 64), esc(quote))
+	if order.Fee > 0 {
+		fmt.Fprintf(&b, "<b>Fee:</b> %s %s\n", formatAlertNumber(order.Fee), esc(quote))
+	}
+	switch order.Reason {
+	case model.OrderReasonStopLoss:
+		b.WriteString("<b>Reason:</b> stop-loss\n")
+	case model.OrderReasonTakeProfit:
+		b.WriteString("<b>Reason:</b> take-profit\n")
+	}
 	if order.Side == model.SideTypeSell && order.Profit != 0 {
 		fmt.Fprintf(&b, "<b>Trade result:</b> %+.2f%%", order.Profit*100)
 		if order.ProfitValue != 0 {
@@ -184,6 +211,17 @@ func formatSessionEventAlert(session *model.Session, eventType model.SessionEven
 	fmt.Fprintf(&b, "<b>Pair:</b> %s\n", esc(session.Pair))
 	writeSessionLines(&b, session)
 	fmt.Fprintf(&b, "<b>Time:</b> %s", at.Format("2006-01-02 15:04:05 MST"))
+	return b.String()
+}
+
+func formatSessionFailureAlert(session *model.Session, retryIn time.Duration, at time.Time) string {
+	var b strings.Builder
+	b.WriteString("⚠️ <b>Signal session is down</b>\n\n")
+	fmt.Fprintf(&b, "<b>Pair:</b> %s\n", esc(session.Pair))
+	writeSessionLines(&b, session)
+	fmt.Fprintf(&b, "<b>Error:</b> %s\n", esc(session.Error))
+	fmt.Fprintf(&b, "<b>Time:</b> %s\n\n", at.Format("2006-01-02 15:04:05 MST"))
+	fmt.Fprintf(&b, "<i>No signals until it runs again. Next attempt in %s, then until it succeeds or you stop the session.</i>", retryIn)
 	return b.String()
 }
 

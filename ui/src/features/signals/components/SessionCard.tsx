@@ -6,7 +6,7 @@ import { SessionStatusBadge } from '@/components/common/StatusBadge';
 import { Button } from '@/components/ui/button';
 import { formatSignedPct, pnlTextClass } from '@/lib/format';
 import { formatClientDateTime } from '@/lib/time';
-import { sessionStrategyLabel, shortSessionId } from '../sessionLabels';
+import { canStop, sessionStrategyLabel, shortSessionId } from '../sessionLabels';
 
 interface SessionCardProps {
   session: SignalSession;
@@ -19,6 +19,7 @@ interface SessionCardProps {
 export function SessionCard({ session, pending, onStop, onResume, onDelete }: SessionCardProps) {
   const navigate = useNavigate();
   const running = session.status === 'running';
+  const stoppable = canStop(session);
 
   return (
     <div
@@ -49,13 +50,21 @@ export function SessionCard({ session, pending, onStop, onResume, onDelete }: Se
             valueClassName: pnlTextClass(session.stats?.pnl_pct),
           },
           { label: 'Started', value: formatClientDateTime(session.created_at) },
-          ...(running ? [] : [{ label: 'Stopped', value: formatClientDateTime(session.updated_at) }]),
+          ...(running
+            ? []
+            : [{ label: 'Stopped', value: formatClientDateTime(session.stopped_at ?? session.updated_at) }]),
         ]}
       />
 
+      {session.error && (
+        <p className="mb-4 line-clamp-2 text-xs break-words text-destructive" title={session.error}>
+          {session.error}
+        </p>
+      )}
+
       {/* Buttons must not trigger the card navigation. */}
       <div className="flex items-center gap-2 border-t pt-4" onClick={(event) => event.stopPropagation()}>
-        {running ? (
+        {stoppable ? (
           <Button
             variant="outline"
             className="flex-1 text-warning hover:text-warning"
@@ -76,9 +85,9 @@ export function SessionCard({ session, pending, onStop, onResume, onDelete }: Se
         )}
         <Button
           variant="outline"
-          size={running ? 'icon' : 'default'}
+          size={stoppable ? 'icon' : 'default'}
           className={
-            running
+            stoppable
               ? 'text-destructive hover:text-destructive'
               : 'flex-1 text-destructive hover:text-destructive'
           }
@@ -86,7 +95,7 @@ export function SessionCard({ session, pending, onStop, onResume, onDelete }: Se
           disabled={pending}
           onClick={onDelete}
         >
-          <Trash2 /> {!running && 'Delete'}
+          <Trash2 /> {!stoppable && 'Delete'}
         </Button>
       </div>
     </div>

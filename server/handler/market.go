@@ -32,8 +32,8 @@ func (h *Handler) HandlePairs(w http.ResponseWriter, r *http.Request) {
 
 	// 1. No param: return simple list of pair names from the loaded file.
 	if len(requested) == 0 {
-		pairs := make([]string, 0, len(h.pairsData))
 		h.mu.Lock()
+		pairs := make([]string, 0, len(h.pairsData))
 		for p := range h.pairsData {
 			pairs = append(pairs, p)
 		}
@@ -77,7 +77,7 @@ func (h *Handler) lastQuotes(ctx context.Context, pairs []string) (map[string]fl
 				wg.Done()
 			}()
 
-			quote, err := h.exc.LastQuote(ctx, pair)
+			quote, err := h.exchange().LastQuote(ctx, pair)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -93,7 +93,7 @@ func (h *Handler) lastQuotes(ctx context.Context, pairs []string) (map[string]fl
 }
 
 func (h *Handler) HandleMarketTickers(w http.ResponseWriter, r *http.Request) {
-	if h.exc == nil {
+	if h.exchange() == nil {
 		writeError(w, errorStatus(errExchangeUnavailable), errExchangeUnavailable.Error())
 		return
 	}
@@ -119,7 +119,7 @@ func (h *Handler) HandleMarketTickers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleMarketCandles(w http.ResponseWriter, r *http.Request) {
-	if h.exc == nil {
+	if h.exchange() == nil {
 		writeError(w, errorStatus(errExchangeUnavailable), errExchangeUnavailable.Error())
 		return
 	}
@@ -150,7 +150,7 @@ func (h *Handler) HandleMarketCandles(w http.ResponseWriter, r *http.Request) {
 		limit = value
 	}
 
-	candles, err := h.exc.CandlesByLimit(r.Context(), pair, timeframe, limit)
+	candles, err := h.exchange().CandlesByLimit(r.Context(), pair, timeframe, limit)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("fetch candles: %v", err))
 		return
@@ -162,12 +162,12 @@ func (h *Handler) HandleMarketCandles(w http.ResponseWriter, r *http.Request) {
 // HandleMarketPortfolio values the Binance account in USDT. It answers 503
 // when the account cannot be read (missing or invalid API key).
 func (h *Handler) HandleMarketPortfolio(w http.ResponseWriter, r *http.Request) {
-	if h.exc == nil {
+	if h.exchange() == nil {
 		writeError(w, errorStatus(errExchangeUnavailable), errExchangeUnavailable.Error())
 		return
 	}
 
-	acc, err := h.exc.Account()
+	acc, err := h.exchange().Account()
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, fmt.Sprintf("binance account unavailable: %v", err))
 		return

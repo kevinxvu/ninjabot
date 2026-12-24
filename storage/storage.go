@@ -33,6 +33,18 @@ type TelegramAlertSettingsStorage interface {
 	SaveTelegramAlertSettings(settings *model.TelegramAlertSettings) error
 }
 
+// SessionFieldStorage updates single session fields, leaving updated_at and any
+// concurrent change to the rest of the session alone.
+type SessionFieldStorage interface {
+	SetSessionTelegramAlerts(id string, enabled bool) error
+	SetSessionLastActive(id string, at time.Time) error
+}
+
+// SessionOrderStorage lists the orders of a single session.
+type SessionOrderStorage interface {
+	OrdersBySession(sessionID string) ([]*model.Order, error)
+}
+
 func WithStatusIn(status ...model.OrderStatusType) OrderFilter {
 	return func(order model.Order) bool {
 		for _, s := range status {

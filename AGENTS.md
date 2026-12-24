@@ -91,6 +91,7 @@ server/
     market.go             /api/pairs, /api/market/{tickers,candles,portfolio}
     signal.go             /api/realtime-signals/* HTTP handlers
     signal_manager.go     Realtime session lifecycle (start/stop/resume/recover, chart rebuild, balances)
+    session_*.go          Session stats, equity curve, CSV, stop-loss/take-profit guard, automatic restarts
     ws.go                 /ws/market upgrade + SUBSCRIBE_CANDLE handling
     types.go              Request/response structs (keep in sync with ui/src/api/types.ts)
   ws/ws.go                MarketWebsocketManager: Binance ticker/kline streams broadcast to all WS clients
@@ -130,14 +131,15 @@ docs/backtest-flow.md     Detailed backtest flow walkthrough (Vietnamese)
 | `GET /api/realtime-signals/:id` | Session with orders, events, wallet balances and `stats` |
 | `GET /api/realtime-signals/:id/chart` | Chart payload for the session (also includes `events`) |
 | `POST /api/realtime-signals/:id/stop`, `/resume` | Lifecycle |
+| `GET /api/realtime-signals/:id/history` | Orders of the session as CSV (UTC times) |
 | `POST /api/realtime-signals/:id/telegram` | `{enabled}`: turn the session's Telegram alerts on/off (applies to running bots) |
 | `GET/PUT /api/settings/telegram` | Telegram alert settings (single SQLite row). The token is never returned (`has_token`, `token_hint`); an empty `bot_token` on PUT keeps the saved one |
 | `POST /api/settings/telegram/test` | Send a test message with the submitted (unsaved) settings; 502 with Telegram's error on failure |
 | `DELETE /api/realtime-signals/:id` | Delete session |
-| `GET /ws/market` | WebSocket. Server → client messages: `TICKER {pair, price}`, `CANDLE {pair, data: model.Candle}`, `ORDER {session_id, data}`, `ERROR`. Client → server: `{action: "SUBSCRIBE_CANDLE", pair, timeframe}` |
+| `GET /ws/market` | WebSocket. Server → client messages: `TICKER {pair, price}`, `CANDLE {pair, timeframe, data: model.Candle}`, `ORDER {session_id, data}`, `ERROR`. Client → server: `{action: "SUBSCRIBE_CANDLE", pair, timeframe}` |
 
-When Binance is unreachable at startup the server still runs: market endpoints and starting, resuming or charting
-sessions answer 503 (`errExchangeUnavailable`). `h.exc` and `SignalManager.exchange` are nil then, so check them first.
+When Binance is unreachable at startup the server still runs and retries in the background (`retryConnect`, then `Handler.SetExchange`). Until then market endpoints and starting, resuming or charting
+sessions answer 503 (`errExchangeUnavailable`). `h.exchange()` and `SignalManager.feeder()` return nil then, so check them first.
 
 All handlers are wrapped with `serverhandler.Middleware` (panic recovery + request log).
 Every API error is JSON `{"error": "..."}` written with `writeError`; map domain errors with `errorStatus`
@@ -162,7 +164,7 @@ Backtest details that matter for correctness:
 - `checkHistoryLength` rejects (400) a history shorter than the strategy's `WarmupPeriod` + 10 candles, so a run never ends with zero trades just for lack of data. `WarmupPeriod` must cover every indicator's lookback (plus one candle for crossovers); `TestWarmupCoversIndicators` enforces it. The UI's per-strategy `recommendedDays` and `recommendedTimeframe` (in `strategies.ts`) only set the form defaults, and `maxHistoryDays` (`components/market/timeframes.ts`) caps the form at 1500 days (365 under 1h); set `recommendedTimeframe` for every strategy without a `fixedTimeframe`.
 - In backtest mode the order controller's wall-clock ticker is not started; `backtestCandles` calls `Controller.UpdateOrders()` after each candle that had pending orders, so limit/OCO fills are settled in simulated time.
 
-- Fees: `fee_pct` (percent, default 0.1) is charged by `PaperWallet` (`WithPaperFee`) on every fill. As on Binance spot, a buy pays it from the asset it receives, so strategies must sell `order.NetQuantity()`, not `Quantity`. `order.Controller` profits are net of fees, so realized profits plus open positions add up to the wallet's gain. Realtime sessions charge no fee.
+- Fees: `fee_pct` (percent, default 0.1) is charged by `PaperWallet` (`WithPaperFee`) on every fill. As on Binance spot, a buy pays it from the asset it receives, so strategies must sell `order.NetQuantity()`, not `Quantity`. `order.Controller` profits are net of fees, so realized profits plus open positions add up to the wallet's gain. Realtime sessions charge the same way with their `fee_pct` (default 0.1; sessions created before it existed keep 0).
 - The wallet holds the pairs' quote asset (e.g. BTC for ETHBTC): all pairs of a run must share it, and every amount of the summary (`base_coin`) is in it. `initial_capital` must be at least 10 units, the smallest order the strategies place.
 - When one candle reaches both legs of an OCO, `PaperWallet` fills the stop-loss (the order inside a candle is unknown), unless the candle opened at or above the take profit.
 - `PaperWallet` reserves a pending order's funds once per order (or OCO group) in `locks`; `release` gives them back on fill or cancel, then `settle` applies the fill. A short is a negative asset balance with its collateral taken from the quote. Limit orders fill when the candle's high/low reaches them, and `Order.Price` is the executed price, also for stops.
@@ -182,18 +184,27 @@ See `docs/backtest-flow.md` for a step-by-step walkthrough.
 ### Realtime signals (`server/handler/signal_manager.go`)
 
 - Sessions, orders and session events are persisted with gorm/SQLite in `ninjabot.db` (`storage/sqlite`). `ninjabot.db` is git-ignored local state.
-- Each running session is a background `bot.Run` goroutine on a `PaperWallet` fed by live Binance data, on its own context (never the request's). Its strategy is built via `internal/registry` from the session's stored `fast_period`/`slow_period` (only `emacross` and `turtle` are registered; the UI only offers `emacross`).
+- Each running session is a background `bot.Run` goroutine on a `PaperWallet` fed by live Binance data, on its own context (never the request's). Its strategy is built via `internal/registry` from the session's stored parameters. Registered: `emacross`, `turtle`, `supertrend`, `rsipullback`, `squeeze`, `fibonacci`, `ocosell`. `dca` and `trailingstop` are not, because they keep state in memory that a resume would lose. The `realtime` flag in `strategies.ts` must match the registry.
 - Start/resume reserve the session (`starting` map) and fetch chart candles without holding `SignalManager.mu`. `StopSession` cancels the bot's context, waits (up to 10s) for `bot.Run` to return, then persists the stopped state. In live mode `Run` returns on cancel and closes its Binance kline stream (`exchange/binance/stream.go`, which also retries failed dials and reconnects with a backoff up to 30s); never open data feeds on `context.Background()`.
 - On resume, wallet balances are rebuilt from order history (`CalculateBalancesFromOrders`) and so is the open position (`order.Controller.RestorePositions`), so the first SELL after a resume reports its profit.
 - `stats` (`model.SessionStats`, `server/handler/session_stats.go`) values the wallet at the last price in the pair's quote asset. PnL compares it with the initial capital valued at the same price, i.e. against simply holding the initial asset. Win rate uses orders with a realized `profit` (orders saved before profit was persisted have none). The detail page re-values it with the live ticker (`features/signals/sessionStats.ts`); keep both formulas in sync.
-- `RecoverStaleSessions` marks sessions left `running` after a crash as `stopped`. The STOP event uses the session's last `UpdatedAt`.
+- `auto_resume` means the user wants the session running. `session_supervisor.go` restarts those sessions after a server restart or a failure, retrying with a backoff (10s to 5min); a user stop clears it, and a start or resume the user requested that fails is not retried. A failure sets status `error` with the reason in `error`, records one `ERROR` event and sends one Telegram alert per outage (regardless of `notify_session_events`). Signals raised while a session was down are not traded. Lock `stateMu` around any read-modify-write of a session's status.
+- On resume `WithRestoredOrders` puts open orders (OCO legs) back in the wallet with their funds reserved, and restores the average entry price. Restored orders only fill on candles after they were placed. `SessionStorageWrapper` limits a bot to its own session's orders, because paper order IDs repeat between sessions.
+- `stop_loss_pct`/`take_profit_pct` are enforced by `exitGuard` (`session_guard.go`) on every live price update with a market sell. They are rejected for `fibonacci` and `ocosell`, whose OCO locks the position. The order's `reason` tells which exit fired.
+- The equity curve is not stored: `sessionEquity` replays the orders over the chart candles, so it covers all runs and also stopped sessions.
+- `RecoverStaleSessions` marks sessions left `running` after a crash as `stopped`. The STOP event uses the last trace of the bot: its one-minute heartbeat (`last_active_at`), a lifecycle event or an order. `stopped_at` is what the UI shows; `updated_at` changes on every save.
+- Bots with a paper wallet replay the candles that closed while Binance was unreachable (`DataFeedSubscription.EnableBackfill`), so their orders fill at those candles' closes. Bots trading real funds don't, because they would act on outdated signals.
+- Live bots preload `ninjabot.PreloadLimit` candles (5x the warmup, at most 999) because EMA-like indicators need more than the warmup to converge; session charts start from the same history.
+- `model.PriorityQueue` keeps the arrival order of equal items. The price updates of one candle compare equal, so without it an older price could be processed after a newer one and fire an exit at the wrong price.
+- Paper orders carry the open time of their candle. `orderSignalTime` gives the real signal time (the close), used by Telegram alerts and `signal_at`; chart markers stay on the candle.
+- The wallet is valued in the pair's quote asset. `exchange.MinOrderValue` is the smallest order per quote (10 USDT, 0.0001 BTC, 0.005 ETH); `emacross` and the start request use it, and `minOrderValue` in `ui/src/lib/pairs.ts` mirrors it.
 - `GetSessionChart` serves the running bot's in-memory chart; for stopped sessions it rebuilds a fresh chart per request, limited to the last `maxRealtimeChartCandles` (3000) candles. `fetchSessionChartCandles` paginates Binance klines in 1000-candle windows. Keep that pattern for any long history fetch (Binance's hard limit is 1000 candles per request).
 - Orders are pushed to WS clients through `WsNotifier`.
 - Telegram alerts (`signal_alerts.go`, `server/telegram`): `SignalAlerter` sends one message per FILLED order of a session with `telegram_alerts` (plus optional start/resume/stop messages), gated by `model.TelegramAlertSettings` (Settings page). They are signals only: nothing is traded. Sending is async and errors are only logged. `withRequestLog` redacts `bot_token`-like fields; never log the token or a Bot API URL.
 
-### WebSocket caveat
+### Market WebSocket (`server/ws/ws.go`)
 
-`MarketWebsocketManager` holds **one** active kline stream for the whole server, and every message is broadcast to every client (each client has its own send queue; slow clients are dropped). Any `SUBSCRIBE_CANDLE` replaces the stream for everyone, so two tabs watching different pairs/timeframes interfere with each other. Clients must filter `CANDLE` messages by `pair` (the UI does). The ticker stream is fixed to BTC/ETH/SOL/BNB-USDT at startup.
+Each browser client watches at most one pair and timeframe (`SUBSCRIBE_CANDLE` replaces its previous one). Clients watching the same one share a Binance stream, which closes with its last watcher. `CANDLE` messages carry `pair` and `timeframe` and only reach the clients watching them; the UI still checks both, because a message may be in flight while it switches. `TICKER`, `ORDER` and `ERROR` go to every client. Each client has its own send queue; slow clients are dropped. `keepStream` reconnects every Binance stream (Binance closes them after 24 hours at the latest). The ticker stream is fixed to BTC/ETH/SOL/BNB-USDT, so the price of other pairs comes from their candles.
 
 ## Frontend (`ui/`)
 
@@ -224,7 +235,7 @@ Conventions:
 - Import with the `@/` alias. Put module-only code in `features/<module>/`; promote it to `components/` or `lib/` once a second module needs it.
 - All HTTP calls go through `src/api/*`. Add response types to `api/types.ts`, mirroring the Go structs.
 - Fetch data with `useAsync(key, fetcher)`, where the key encodes the inputs (e.g. `` `candles:${pair}:${timeframe}` ``) and `null` skips the fetch. Don't call `setState` synchronously in effects or read refs during render; ESLint (`react-hooks` v7) rejects both.
-- Use `useMarketSocket` for `/ws/market`; never open WebSockets ad hoc.
+- Use `useMarketSocket` for `/ws/market`; never open WebSockets ad hoc. It reconnects by itself; pass `onReconnect` to reload what was missed.
 - Show user-facing times through `lib/time.ts` helpers (client timezone, 24h), never raw `toLocaleString()` or UTC strings into Plotly.
 - Plotly cannot read CSS variables. Chart colors come from `components/charts/theme.ts`, and new charts should build layouts with `baseTimeLayout`. Always render charts through `components/charts/Plot` so Plotly (~4.6 MB) stays a lazily loaded chunk.
 - Use `ConfirmDialog` for destructive confirmations and inline messages for errors. No `alert()`/`confirm()`.

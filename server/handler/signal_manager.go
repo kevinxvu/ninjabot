@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -12,13 +14,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/rodrigo-brito/ninjabot"
 	"github.com/rodrigo-brito/ninjabot/exchange"
-	exbinance "github.com/rodrigo-brito/ninjabot/exchange/binance"
 	expaperwallet "github.com/rodrigo-brito/ninjabot/exchange/paperwallet"
 	"github.com/rodrigo-brito/ninjabot/internal/registry"
 	"github.com/rodrigo-brito/ninjabot/model"
 	"github.com/rodrigo-brito/ninjabot/plot"
 	"github.com/rodrigo-brito/ninjabot/server/telegram"
 	serverws "github.com/rodrigo-brito/ninjabot/server/ws"
+	"github.com/rodrigo-brito/ninjabot/service"
 	"github.com/rodrigo-brito/ninjabot/storage"
 	"github.com/rodrigo-brito/ninjabot/strategy"
 	"github.com/rodrigo-brito/ninjabot/strategy/strategies" // also registers built-in strategies
@@ -28,6 +30,7 @@ import (
 // WsNotifier pushes bot events to WebSocket.
 type WsNotifier struct {
 	SessionID string
+	Timeframe string
 	wsManager *serverws.MarketWebsocketManager
 }
 
@@ -35,6 +38,8 @@ func (n WsNotifier) Notify(msg string) {}
 
 func (n WsNotifier) OnOrder(order model.Order) {
 	order.SessionID = n.SessionID
+	signalAt := signalTimeOf(order, n.Timeframe)
+	order.SignalAt = &signalAt
 	n.wsManager.Broadcast(serverws.WSMessage{
 		Type:      "ORDER",
 		SessionID: n.SessionID,
@@ -73,34 +78,51 @@ const botStopTimeout = 10 * time.Second
 
 // SignalManager manages realtime signal (live trading) sessions.
 type SignalManager struct {
-	mu        sync.Mutex
-	bots      map[string]*botInstance
-	starting  map[string]context.CancelFunc
-	db        storage.Storage
-	exchange  *exbinance.Binance
+	mu       sync.Mutex
+	bots     map[string]*botInstance
+	starting map[string]context.CancelFunc
+	// stateMu serializes the read-modify-write of a session's status, so a stop
+	// is never undone by a resume or a failure. Never lock it while holding mu.
+	stateMu sync.Mutex
+	// supervised holds the sessions with automatic restarts, by ID.
+	supervised map[string]*supervision
+	db         storage.Storage
+	// exchange returns nil while Binance is unreachable.
+	exchange  func() service.Feeder
 	wsManager *serverws.MarketWebsocketManager
 	// alerter is nil when the storage cannot hold Telegram settings.
 	alerter *SignalAlerter
 }
 
-// NewSignalManager creates a new SignalManager.
-func NewSignalManager(db storage.Storage, exc *exbinance.Binance, ws *serverws.MarketWebsocketManager) *SignalManager {
+// NewSignalManager creates a new SignalManager. exchange returns the market data
+// source, or nil while it is unavailable. Call ResumeInterrupted to restart the
+// sessions that were running when the server stopped.
+func NewSignalManager(db storage.Storage, exchange func() service.Feeder, ws *serverws.MarketWebsocketManager) *SignalManager {
 	m := &SignalManager{
-		bots:      make(map[string]*botInstance),
-		starting:  make(map[string]context.CancelFunc),
-		db:        db,
-		exchange:  exc,
-		wsManager: ws,
-		alerter:   NewSignalAlerter(db, telegram.NewClient()),
+		bots:       make(map[string]*botInstance),
+		starting:   make(map[string]context.CancelFunc),
+		db:         db,
+		supervised: make(map[string]*supervision),
+		exchange:   exchange,
+		wsManager:  ws,
+		alerter:    NewSignalAlerter(db, telegram.NewClient()),
 	}
 	m.RecoverStaleSessions()
 	return m
 }
 
+// feeder returns the market data source, nil while it is unavailable.
+func (m *SignalManager) feeder() service.Feeder {
+	if m.exchange == nil {
+		return nil
+	}
+	return m.exchange()
+}
+
 // RecoverStaleSessions marks any sessions that were left as "running" in the DB
-// (e.g. after a process crash) as "stopped" and records a STOP event for them.
-// The STOP event timestamp uses session.UpdatedAt (the last DB write before the crash),
-// which is a better estimate of when the bot actually stopped than time.Now().
+// (e.g. after a process crash) as "stopped" and records a STOP event for them,
+// dated when the bot was last known to be active. They keep AutoResume, so
+// ResumeInterrupted restarts them.
 func (m *SignalManager) RecoverStaleSessions() {
 	sessions, err := m.db.GetSessionsByType("REALTIME_SIGNAL")
 	if err != nil {
@@ -111,42 +133,85 @@ func (m *SignalManager) RecoverStaleSessions() {
 		if s.Status != "running" {
 			continue
 		}
-		// Capture the last-known-active time BEFORE we modify the session.
-		// If UpdatedAt was never set after creation, fall back to CreatedAt.
-		stoppedAt := s.UpdatedAt
-		if !stoppedAt.After(s.CreatedAt) {
-			stoppedAt = s.CreatedAt
-		}
-
-		s.Status = "stopped"
-		s.UpdatedAt = time.Now()
-		if err := m.db.UpdateSession(s); err != nil {
-			log.Errorf("RecoverStaleSessions: failed to update session %s: %v", s.ID, err)
-			continue
-		}
 		events, err := m.db.GetSessionEvents(s.ID)
 		if err != nil {
 			log.Errorf("RecoverStaleSessions: failed to get events for session %s: %v", s.ID, err)
 			continue
 		}
-		hasStop := false
-		for _, e := range events {
-			if e.Type == model.SessionEventTypeStop {
-				hasStop = true
-				break
-			}
+		stoppedAt := lastKnownActive(s, events)
+
+		s.Status = "stopped"
+		s.StoppedAt = &stoppedAt
+		s.AutoResume = true
+		if err := m.db.UpdateSession(s); err != nil {
+			log.Errorf("RecoverStaleSessions: failed to update session %s: %v", s.ID, err)
+			continue
 		}
-		if !hasStop {
+		// Events are sorted by time. An earlier STOP belongs to a previous run
+		// when the session was resumed since.
+		var last model.SessionEventType
+		if len(events) > 0 {
+			last = events[len(events)-1].Type
+		}
+		if last != model.SessionEventTypeStop && last != model.SessionEventTypeError {
 			if err := m.db.CreateSessionEvent(&model.SessionEvent{
 				SessionID: s.ID,
 				Type:      model.SessionEventTypeStop,
-				CreatedAt: stoppedAt, // last-known-active time, not recovery time
+				CreatedAt: stoppedAt,
 			}); err != nil {
 				log.Errorf("RecoverStaleSessions: failed to create STOP event for session %s: %v", s.ID, err)
 			}
 		}
 		log.Infof("RecoverStaleSessions: marked session %s as stopped (stoppedAt: %s)", s.ID, stoppedAt.Format(time.RFC3339))
 	}
+}
+
+// lastKnownActive returns the latest trace a session's bot left: its heartbeat,
+// a lifecycle event or an order.
+func lastKnownActive(session *model.Session, events []model.SessionEvent) time.Time {
+	latest := session.CreatedAt
+	consider := func(at time.Time) {
+		if at.After(latest) {
+			latest = at
+		}
+	}
+	if session.LastActiveAt != nil {
+		consider(*session.LastActiveAt)
+	}
+	for _, event := range events {
+		consider(event.CreatedAt)
+	}
+	for _, order := range session.Orders {
+		consider(signalTimeOf(order, session.Timeframe))
+	}
+	return latest
+}
+
+// signalTimeOf returns the stored signal time of an order. Orders saved by older
+// builds have none, so it is derived from their candle.
+func signalTimeOf(order model.Order, timeframe string) time.Time {
+	if order.SignalAt != nil {
+		return *order.SignalAt
+	}
+	return orderSignalTime(order, timeframe, time.Now())
+}
+
+// orderSignalTime returns when an order was really raised: orders carry the open
+// time of their candle, but the strategy acts when that candle closes. Orders
+// filled inside a candle that is still open count as filled now.
+func orderSignalTime(order model.Order, timeframe string, now time.Time) time.Time {
+	at := order.UpdatedAt
+	if at.IsZero() {
+		at = order.CreatedAt
+	}
+	duration, ok := timeframeDuration(timeframe)
+	if !ok || at.IsZero() {
+		return at
+	}
+	if closed := at.Add(duration); closed.Before(now) {
+		return closed
+	}
+	return now
 }
 
 // StartSignalRequest holds parameters for starting a realtime signal session.
@@ -158,15 +223,24 @@ type StartSignalRequest struct {
 	InitialAmount float64 `json:"initial_amount"`
 	FastPeriod    int     `json:"fast_period"`
 	SlowPeriod    int     `json:"slow_period"`
+	FibPivot      int     `json:"fib_pivot"`
+	FibLevel      float64 `json:"fib_level"`
+	// FeePct is the trading fee per order in percent; nil means defaultFeePct.
+	FeePct *float64 `json:"fee_pct"`
+	// StopLossPct and TakeProfitPct are percentages from the average entry
+	// price; 0 disables them.
+	StopLossPct   float64 `json:"stop_loss_pct"`
+	TakeProfitPct float64 `json:"take_profit_pct"`
 	// TelegramAlerts sends a Telegram message on each BUY/SELL signal.
 	TelegramAlerts bool `json:"telegram_alerts"`
 }
 
-func (m *SignalManager) recordSessionEvent(sessionID string, eventType model.SessionEventType) {
+func (m *SignalManager) recordSessionEvent(sessionID string, eventType model.SessionEventType, message string) {
 	err := m.db.CreateSessionEvent(&model.SessionEvent{
 		SessionID: sessionID,
 		Type:      eventType,
 		CreatedAt: time.Now(),
+		Message:   message,
 	})
 	if err != nil {
 		log.Errorf("Failed to record session event %s for %s: %v", eventType, sessionID, err)
@@ -174,7 +248,7 @@ func (m *SignalManager) recordSessionEvent(sessionID string, eventType model.Ses
 }
 
 func realtimeChartCandleLimit(currentStrategy strategy.Strategy) int {
-	return currentStrategy.WarmupPeriod()
+	return ninjabot.PreloadLimit(currentStrategy.WarmupPeriod())
 }
 
 func timeframeDuration(timeframe string) (time.Duration, bool) {
@@ -210,7 +284,8 @@ func timeframeDuration(timeframe string) (time.Duration, bool) {
 const maxRealtimeChartCandles = 3000
 
 // realtimeChartStartTime returns where the session chart history begins: the
-// session start minus the strategy warmup, but no more than
+// session start minus the history the bot itself loads (so both compute the same
+// indicators), but no more than
 // maxRealtimeChartCandles before end.
 func realtimeChartStartTime(session *model.Session, currentStrategy strategy.Strategy, end time.Time) time.Time {
 	duration, ok := timeframeDuration(session.Timeframe)
@@ -218,7 +293,7 @@ func realtimeChartStartTime(session *model.Session, currentStrategy strategy.Str
 		return session.CreatedAt
 	}
 
-	start := session.CreatedAt.Add(-duration * time.Duration(currentStrategy.WarmupPeriod()))
+	start := session.CreatedAt.Add(-duration * time.Duration(realtimeChartCandleLimit(currentStrategy)))
 	if earliest := end.Add(-duration * maxRealtimeChartCandles); start.Before(earliest) {
 		start = earliest
 	}
@@ -257,7 +332,7 @@ func sessionEventsForDisplay(session *model.Session) []model.SessionEvent {
 		switch event.Type {
 		case model.SessionEventTypeStart:
 			hasStart = true
-		case model.SessionEventTypeStop:
+		case model.SessionEventTypeStop, model.SessionEventTypeError:
 			hasStop = true
 		}
 	}
@@ -289,7 +364,7 @@ func (m *SignalManager) fetchSessionChartCandles(ctx context.Context, session *m
 	start := realtimeChartStartTime(session, currentStrategy, end)
 	duration, ok := timeframeDuration(session.Timeframe)
 	if !ok {
-		return m.exchange.CandlesByPeriod(ctx, session.Pair, session.Timeframe, start, end)
+		return m.feeder().CandlesByPeriod(ctx, session.Pair, session.Timeframe, start, end)
 	}
 
 	const maxCandlesPerRequest = 1000
@@ -303,7 +378,7 @@ func (m *SignalManager) fetchSessionChartCandles(ctx context.Context, session *m
 			chunkEnd = end
 		}
 
-		chunk, err := m.exchange.CandlesByPeriod(ctx, session.Pair, session.Timeframe, cursor, chunkEnd)
+		chunk, err := m.feeder().CandlesByPeriod(ctx, session.Pair, session.Timeframe, cursor, chunkEnd)
 		if err != nil {
 			return nil, err
 		}
@@ -343,7 +418,7 @@ func (m *SignalManager) fetchSessionChartCandles(ctx context.Context, session *m
 
 func (m *SignalManager) hydrateRecentChartCandles(ctx context.Context, chart *plot.Chart, pair, timeframe string, currentStrategy strategy.Strategy) {
 	limit := realtimeChartCandleLimit(currentStrategy)
-	candles, err := m.exchange.CandlesByLimit(ctx, pair, timeframe, limit)
+	candles, err := m.feeder().CandlesByLimit(ctx, pair, timeframe, limit)
 	if err != nil {
 		log.Errorf("Failed to fetch recent candles for chart: %v", err)
 		return
@@ -362,19 +437,27 @@ func CalculateBalancesFromOrders(session *model.Session) map[string]float64 {
 
 	for _, order := range session.Orders {
 		if order.Status == model.OrderStatusTypeFilled {
-			baseAsset, quoteAsset := exchange.SplitAssetQuote(order.Pair)
-			orderValue := order.Price * order.Quantity
-
-			if order.Side == model.SideTypeBuy {
-				balancesMap[baseAsset] += order.Quantity
-				balancesMap[quoteAsset] -= orderValue
-			} else if order.Side == model.SideTypeSell {
-				balancesMap[quoteAsset] += orderValue
-				balancesMap[baseAsset] -= order.Quantity
-			}
+			applyOrder(balancesMap, order)
 		}
 	}
 	return balancesMap
+}
+
+// applyOrder moves the balances of a filled order, fee included.
+func applyOrder(balances map[string]float64, order model.Order) {
+	baseAsset, quoteAsset := exchange.SplitAssetQuote(order.Pair)
+	value := order.Price * order.Quantity
+
+	if order.Side == model.SideTypeBuy {
+		balances[baseAsset] += order.NetQuantity()
+		balances[quoteAsset] -= value
+	} else {
+		balances[baseAsset] -= order.Quantity
+		balances[quoteAsset] += value
+	}
+	if !order.FeeInBase {
+		balances[quoteAsset] -= order.Fee
+	}
 }
 
 // buildBot creates the paper wallet, bot and chart for a session. ctx is only
@@ -385,7 +468,8 @@ func (m *SignalManager) buildBot(ctx, botCtx context.Context, session *model.Ses
 	assets := CalculateBalancesFromOrders(session)
 
 	options := []expaperwallet.PaperWalletOption{
-		expaperwallet.WithDataFeed(m.exchange),
+		expaperwallet.WithDataFeed(m.feeder()),
+		expaperwallet.WithPaperFee(session.FeePct/100, session.FeePct/100),
 	}
 
 	for asset, amount := range assets {
@@ -394,9 +478,14 @@ func (m *SignalManager) buildBot(ctx, botCtx context.Context, session *model.Ses
 		}
 	}
 
+	// Balances first: open orders reserve their funds from them.
+	options = append(options, expaperwallet.WithRestoredOrders(session.Orders))
+
+	// The wallet is valued in the pair's quote asset, e.g. BTC for ETHBTC.
+	_, quote := exchange.SplitAssetQuote(session.Pair)
 	paperWallet := expaperwallet.NewPaperWallet(
 		botCtx,
-		"USDT",
+		quote,
 		options...,
 	)
 
@@ -408,19 +497,33 @@ func (m *SignalManager) buildBot(ctx, botCtx context.Context, session *model.Ses
 
 	notifier := WsNotifier{
 		SessionID: session.ID,
+		Timeframe: session.Timeframe,
 		wsManager: m.wsManager,
 	}
 
 	storageWrapper := &SessionStorageWrapper{
 		Storage:   m.db,
 		SessionID: session.ID,
+		Timeframe: session.Timeframe,
+	}
+
+	// The chart keeps the plain strategy: it only needs the indicators.
+	botStrategy := currentStrategy
+	if session.StopLossPct > 0 || session.TakeProfitPct > 0 {
+		botStrategy = &exitGuard{
+			Strategy:      currentStrategy,
+			stopLossPct:   session.StopLossPct,
+			takeProfitPct: session.TakeProfitPct,
+			entryPrice:    paperWallet.AvgLongPrice,
+			setReason:     storageWrapper.setReason,
+		}
 	}
 
 	bot, err := ninjabot.NewBot(
 		botCtx,
 		settings,
 		paperWallet,
-		currentStrategy,
+		botStrategy,
 		ninjabot.WithStorage(storageWrapper),
 		ninjabot.WithPaperWallet(paperWallet),
 	)
@@ -511,8 +614,10 @@ func (m *SignalManager) launch(ctx, botCtx context.Context, cancel context.Cance
 
 func (m *SignalManager) run(ctx context.Context, sessionID string, instance *botInstance) {
 	defer close(instance.done)
+	startedAt := time.Now()
 	log.Infof("Starting realtime signal session %s", sessionID)
-	err := instance.Bot.Run(ctx)
+	go m.heartbeat(sessionID, instance.done)
+	err := runBot(ctx, instance.Bot)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Errorf("Bot session %s error: %v", sessionID, err)
 	}
@@ -531,16 +636,45 @@ func (m *SignalManager) run(ctx context.Context, sessionID string, instance *bot
 	}
 
 	instance.Cancel()
-	s, err := m.db.GetSessionByID(sessionID)
-	if err != nil || s.Status != "running" {
+	if err == nil {
+		err = errors.New("the bot stopped unexpectedly")
+	}
+	m.handleFailure(sessionID, err, time.Since(startedAt))
+}
+
+// runBot runs a bot until ctx is cancelled. A panic of its strategy ends only
+// this session, not the server.
+func runBot(ctx context.Context, bot *ninjabot.NinjaBot) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Errorf("bot panic: %v\n%s", rec, debug.Stack())
+			err = fmt.Errorf("panic: %v", rec)
+		}
+	}()
+	return bot.Run(ctx)
+}
+
+// heartbeatInterval bounds the error of the STOP time after a crash.
+const heartbeatInterval = time.Minute
+
+// heartbeat records that the session's bot is alive until done is closed.
+func (m *SignalManager) heartbeat(sessionID string, done <-chan struct{}) {
+	db, ok := m.db.(storage.SessionFieldStorage)
+	if !ok {
 		return
 	}
-	s.Status = "stopped"
-	s.UpdatedAt = time.Now()
-	if err := m.db.UpdateSession(s); err != nil {
-		log.Errorf("Failed to mark session %s as stopped: %v", sessionID, err)
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			if err := db.SetSessionLastActive(sessionID, time.Now()); err != nil {
+				log.Warnf("heartbeat of session %s: %v", sessionID, err)
+			}
+		}
 	}
-	m.recordSessionEvent(sessionID, model.SessionEventTypeStop)
 }
 
 // IsRunning reports whether the session has a live or starting bot.
@@ -552,17 +686,22 @@ func (m *SignalManager) IsRunning(sessionID string) bool {
 	return running || starting
 }
 
-// markFailed flags a session whose bot could not be started.
-func (m *SignalManager) markFailed(session *model.Session) {
+// markFailed flags a session the user could not start. The user sees the error,
+// so it is not retried.
+func (m *SignalManager) markFailed(session *model.Session, cause error) {
+	now := time.Now()
 	session.Status = "error"
-	session.UpdatedAt = time.Now()
+	session.Error = cause.Error()
+	session.AutoResume = false
+	session.UpdatedAt = now
+	session.StoppedAt = &now
 	if err := m.db.UpdateSession(session); err != nil {
 		log.Errorf("Failed to mark session %s as failed: %v", session.ID, err)
 	}
 }
 
 func (m *SignalManager) StartSession(ctx context.Context, req StartSignalRequest) (*model.Session, error) {
-	if m.exchange == nil {
+	if m.feeder() == nil {
 		return nil, errExchangeUnavailable
 	}
 
@@ -578,15 +717,24 @@ func (m *SignalManager) StartSession(ctx context.Context, req StartSignalRequest
 		InitialAmount:  req.InitialAmount,
 		FastPeriod:     req.FastPeriod,
 		SlowPeriod:     req.SlowPeriod,
+		FibPivot:       req.FibPivot,
+		FibLevel:       req.FibLevel,
+		StopLossPct:    req.StopLossPct,
+		TakeProfitPct:  req.TakeProfitPct,
+		AutoResume:     true,
 		TelegramAlerts: req.TelegramAlerts,
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
 
+	if req.FeePct != nil {
+		session.FeePct = *req.FeePct
+	}
+
 	if err := m.db.CreateSession(session); err != nil {
 		return nil, fmt.Errorf("failed to create session in db: %w", err)
 	}
-	m.recordSessionEvent(session.ID, model.SessionEventTypeStart)
+	m.recordSessionEvent(session.ID, model.SessionEventTypeStart, "")
 
 	botCtx, cancel, err := m.reserve(session.ID)
 	if err != nil {
@@ -596,7 +744,7 @@ func (m *SignalManager) StartSession(ctx context.Context, req StartSignalRequest
 		if errors.Is(err, errStartCancelled) {
 			return m.db.GetSessionByID(session.ID)
 		}
-		m.markFailed(session)
+		m.markFailed(session, err)
 		return nil, err
 	}
 	m.alerter.SessionEvent(session, model.SessionEventTypeStart)
@@ -604,40 +752,61 @@ func (m *SignalManager) StartSession(ctx context.Context, req StartSignalRequest
 	return session, nil
 }
 
+// ResumeSession restarts a stopped or failed session at the user's request.
 func (m *SignalManager) ResumeSession(ctx context.Context, sessionID string) (*model.Session, error) {
-	session, err := m.db.GetSessionByID(sessionID)
-	if err != nil {
+	m.forgetSupervision(sessionID)
+	session, err := m.resume(ctx, sessionID, false)
+	if errors.Is(err, ErrSessionBusy) {
+		if session, err = m.db.GetSessionByID(sessionID); err == nil {
+			session.Status = "running"
+		}
+	}
+	return session, err
+}
+
+// resume restarts a session. Automatic resumes leave their failures to the
+// caller, which retries.
+func (m *SignalManager) resume(ctx context.Context, sessionID string, automatic bool) (*model.Session, error) {
+	if _, err := m.db.GetSessionByID(sessionID); err != nil {
 		return nil, err
 	}
-	if m.exchange == nil {
+	if m.feeder() == nil {
 		return nil, errExchangeUnavailable
 	}
 
 	botCtx, cancel, err := m.reserve(sessionID)
-	if errors.Is(err, ErrSessionBusy) {
-		session.Status = "running"
-		return session, nil
-	}
 	if err != nil {
 		return nil, err
 	}
-
-	session.Status = "running"
-	session.UpdatedAt = time.Now()
-	if err := m.db.UpdateSession(session); err != nil {
+	abort := func() {
 		m.mu.Lock()
 		delete(m.starting, sessionID)
 		m.mu.Unlock()
 		cancel()
-		return nil, fmt.Errorf("update session %s: %w", sessionID, err)
 	}
-	m.recordSessionEvent(session.ID, model.SessionEventTypeResume)
+
+	session, err := m.markRunning(botCtx, sessionID, automatic)
+	if errors.Is(err, errStartCancelled) {
+		abort()
+		return m.db.GetSessionByID(sessionID)
+	}
+	if err != nil {
+		abort()
+		return nil, err
+	}
+	message := ""
+	if automatic {
+		message = "Resumed automatically"
+	}
+	m.recordSessionEvent(session.ID, model.SessionEventTypeResume, message)
 
 	if err := m.launch(ctx, botCtx, cancel, session); err != nil {
 		if errors.Is(err, errStartCancelled) {
 			return m.db.GetSessionByID(sessionID)
 		}
-		m.markFailed(session)
+		if !automatic {
+			m.markFailed(session, err)
+		}
 		return nil, err
 	}
 	m.alerter.SessionEvent(session, model.SessionEventTypeResume)
@@ -645,10 +814,36 @@ func (m *SignalManager) ResumeSession(ctx context.Context, sessionID string) (*m
 	return session, nil
 }
 
+// markRunning saves a reserved session as running. It returns errStartCancelled
+// when the user stopped the session since.
+func (m *SignalManager) markRunning(botCtx context.Context, sessionID string, automatic bool) (*model.Session, error) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+
+	session, err := m.db.GetSessionByID(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if botCtx.Err() != nil || automatic && !session.AutoResume {
+		return nil, errStartCancelled
+	}
+
+	session.Status = "running"
+	session.UpdatedAt = time.Now()
+	session.StoppedAt = nil
+	session.AutoResume = true
+	session.Error = ""
+	if err := m.db.UpdateSession(session); err != nil {
+		return nil, fmt.Errorf("update session %s: %w", sessionID, err)
+	}
+	return session, nil
+}
+
 // StopSession cancels the session's bot (running or still starting), waits
 // for it to exit so it cannot place another order, and persists the stopped
 // state before returning, so a follow-up GET sees it.
 func (m *SignalManager) StopSession(sessionID string) error {
+	m.forgetSupervision(sessionID)
 	m.mu.Lock()
 	instance, running := m.bots[sessionID]
 	if running {
@@ -669,20 +864,29 @@ func (m *SignalManager) StopSession(sessionID string) error {
 		}
 	}
 
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
 	session, err := m.db.GetSessionByID(sessionID)
 	if err != nil {
 		return err
 	}
-	if session.Status != "running" && !running && !starting {
+	if session.Status != "running" && !running && !starting && !session.AutoResume {
 		return nil
 	}
 
+	now := time.Now()
+	// A session waiting for a retry already stopped when it failed.
+	if session.StoppedAt == nil || running || starting {
+		session.StoppedAt = &now
+	}
 	session.Status = "stopped"
-	session.UpdatedAt = time.Now()
+	session.UpdatedAt = now
+	session.AutoResume = false
+	session.Error = ""
 	if err := m.db.UpdateSession(session); err != nil {
 		return fmt.Errorf("update session %s: %w", sessionID, err)
 	}
-	m.recordSessionEvent(sessionID, model.SessionEventTypeStop)
+	m.recordSessionEvent(sessionID, model.SessionEventTypeStop, "")
 	m.alerter.SessionEvent(session, model.SessionEventTypeStop)
 	return nil
 }
@@ -690,6 +894,15 @@ func (m *SignalManager) StopSession(sessionID string) error {
 // SetTelegramAlerts turns a session's Telegram alerts on or off. Running bots
 // read the flag on every signal, so the change applies immediately.
 func (m *SignalManager) SetTelegramAlerts(sessionID string, enabled bool) (*model.Session, error) {
+	// Only the flag is written: saving the whole session would also touch
+	// updated_at and could undo a concurrent stop.
+	if db, ok := m.db.(storage.SessionFieldStorage); ok {
+		if err := db.SetSessionTelegramAlerts(sessionID, enabled); err != nil {
+			return nil, fmt.Errorf("update session %s: %w", sessionID, err)
+		}
+		return m.db.GetSessionByID(sessionID)
+	}
+
 	session, err := m.db.GetSessionByID(sessionID)
 	if err != nil {
 		return nil, err
@@ -735,7 +948,7 @@ func (m *SignalManager) GetSessionChart(ctx context.Context, sessionID string) (
 	if exists && instance.Chart != nil && len(instance.Chart.CandlesByPair(session.Pair)) > 0 {
 		return instance.Chart, session, nil
 	}
-	if m.exchange == nil {
+	if m.feeder() == nil {
 		return nil, nil, errExchangeUnavailable
 	}
 
@@ -802,27 +1015,90 @@ func buildSessionStrategy(session *model.Session) strategy.Strategy {
 		Timeframe:  session.Timeframe,
 		FastPeriod: session.FastPeriod,
 		SlowPeriod: session.SlowPeriod,
+		FibPivot:   session.FibPivot,
+		FibLevel:   session.FibLevel,
 	}
 	s, err := registry.Build(session.Strategy, cfg)
 	if err != nil {
 		log.Warnf("unknown strategy %q for session %s, falling back to emacross: %v", session.Strategy, session.ID, err)
 		s, _ = registry.Build("emacross", cfg)
 	}
+	if fib, ok := s.(*strategies.Fibonacci); ok {
+		var lastBuy time.Time
+		for _, order := range session.Orders {
+			if order.Side == model.SideTypeBuy && order.CreatedAt.After(lastBuy) {
+				lastBuy = order.CreatedAt
+			}
+		}
+		fib.RestoreLastBuy(session.Pair, lastBuy)
+	}
 	return s
 }
 
-// SessionStorageWrapper wraps Storage and automatically injects SessionID into Order.
+// SessionStorageWrapper scopes a Storage to one session: orders get its ID and
+// signal time, and only its own orders are listed.
 type SessionStorageWrapper struct {
 	storage.Storage
 	SessionID string
+	Timeframe string
+
+	mu     sync.Mutex
+	reason model.OrderReason
+}
+
+// setReason labels the orders created from now on; "" stops labelling.
+func (s *SessionStorageWrapper) setReason(reason model.OrderReason) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reason = reason
+}
+
+func (s *SessionStorageWrapper) stamp(order *model.Order) {
+	order.SessionID = s.SessionID
+	if order.SignalAt == nil {
+		at := orderSignalTime(*order, s.Timeframe, time.Now())
+		order.SignalAt = &at
+	}
 }
 
 func (s *SessionStorageWrapper) CreateOrder(order *model.Order) error {
-	order.SessionID = s.SessionID
+	s.stamp(order)
+	s.mu.Lock()
+	order.Reason = s.reason
+	s.mu.Unlock()
 	return s.Storage.CreateOrder(order)
 }
 
 func (s *SessionStorageWrapper) UpdateOrder(order *model.Order) error {
-	order.SessionID = s.SessionID
+	s.stamp(order)
+	// The legs of an OCO exit.
+	if order.Status == model.OrderStatusTypeFilled && order.GroupID != nil && order.Reason == "" {
+		order.Reason = model.OrderReasonTakeProfit
+		if order.Type == model.OrderTypeStopLoss {
+			order.Reason = model.OrderReasonStopLoss
+		}
+	}
 	return s.Storage.UpdateOrder(order)
+}
+
+// Orders lists the session's orders only. The paper wallet numbers its orders
+// from 1, so those of other sessions would be mistaken for its own.
+func (s *SessionStorageWrapper) Orders(filters ...storage.OrderFilter) ([]*model.Order, error) {
+	filters = append(filters, func(order model.Order) bool { return order.SessionID == s.SessionID })
+	db, ok := s.Storage.(storage.SessionOrderStorage)
+	if !ok {
+		return s.Storage.Orders(filters...)
+	}
+	orders, err := db.OrdersBySession(s.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(orders, func(order *model.Order) bool {
+		for _, filter := range filters {
+			if !filter(*order) {
+				return true
+			}
+		}
+		return false
+	}), nil
 }

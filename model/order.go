@@ -9,6 +9,14 @@ type SideType string
 type OrderType string
 type OrderStatusType string
 
+// OrderReason is what triggered a protective exit.
+type OrderReason string
+
+const (
+	OrderReasonStopLoss   OrderReason = "stop_loss"
+	OrderReasonTakeProfit OrderReason = "take_profit"
+)
+
 var (
 	SideTypeBuy  SideType = "BUY"
 	SideTypeSell SideType = "SELL"
@@ -59,6 +67,13 @@ type Order struct {
 	Profit      float64 `json:"profit"`
 	ProfitValue float64 `json:"profit_value"`
 	Candle      Candle  `json:"-" gorm:"-"`
+
+	// SignalAt is when a realtime signal was raised or filled. Paper orders carry
+	// the open time of their candle, up to a whole timeframe earlier.
+	SignalAt *time.Time `json:"signal_at,omitempty"`
+	// Reason tells why a realtime order closed a position, when it was not the
+	// strategy's own exit signal.
+	Reason OrderReason `json:"reason,omitempty"`
 }
 
 // NetQuantity returns the base asset quantity the order moved in the wallet: a

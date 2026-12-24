@@ -1,14 +1,18 @@
 package ws
 
 import (
+	"context"
 	"log"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gobinance "github.com/adshao/go-binance/v2"
 	"github.com/gorilla/websocket"
+	"github.com/jpillora/backoff"
 	exbinance "github.com/rodrigo-brito/ninjabot/exchange/binance"
+	"github.com/rodrigo-brito/ninjabot/model"
 )
 
 // WSMessage is the envelope for every /ws/market message in both directions.
@@ -53,19 +57,44 @@ func (c *client) writeLoop() {
 	c.conn.Close()
 }
 
+// streamConnector opens one Binance stream. It calls onEvent for each event and
+// returns go-binance's done channel (closed when the connection ends) and stop
+// channel (closing it shuts the connection down).
+type streamConnector func(onEvent func()) (done, stop chan struct{}, err error)
+
+// candleKey identifies a kline stream.
+type candleKey struct {
+	pair      string
+	timeframe string
+}
+
+// candleStream is a kline stream shared by the clients watching it.
+type candleStream struct {
+	cancel  context.CancelFunc
+	clients map[*websocket.Conn]bool
+}
+
+// MarketWebsocketManager relays Binance streams to the browser clients. Each
+// client watches at most one pair and timeframe; clients watching the same one
+// share its stream.
 type MarketWebsocketManager struct {
-	clients     map[*websocket.Conn]*client
-	clientsMu   sync.Mutex
-	streamMu    sync.Mutex
-	tickerStopC chan struct{}
-	candleStopC chan struct{}
-	activePair  string
-	activeTime  string
+	// clientsMu guards every field below.
+	clientsMu    sync.Mutex
+	clients      map[*websocket.Conn]*client
+	candles      map[candleKey]*candleStream
+	watching     map[*websocket.Conn]candleKey
+	cancelTicker context.CancelFunc
+
+	// connectCandles is replaced by tests.
+	connectCandles func(key candleKey, onCandle func(model.Candle)) streamConnector
 }
 
 func NewMarketWebsocketManager() *MarketWebsocketManager {
 	return &MarketWebsocketManager{
-		clients: make(map[*websocket.Conn]*client),
+		clients:        make(map[*websocket.Conn]*client),
+		candles:        make(map[candleKey]*candleStream),
+		watching:       make(map[*websocket.Conn]candleKey),
+		connectCandles: connectBinanceCandles,
 	}
 }
 
@@ -86,6 +115,7 @@ func (m *MarketWebsocketManager) RemoveClient(conn *websocket.Conn) {
 }
 
 func (m *MarketWebsocketManager) removeLocked(conn *websocket.Conn) {
+	m.unwatchLocked(conn)
 	if c, ok := m.clients[conn]; ok {
 		delete(m.clients, conn)
 		close(c.send)
@@ -98,86 +128,143 @@ func (m *MarketWebsocketManager) Broadcast(msg WSMessage) {
 	m.clientsMu.Lock()
 	defer m.clientsMu.Unlock()
 
-	for conn, c := range m.clients {
+	for conn := range m.clients {
+		m.sendLocked(conn, msg)
+	}
+}
+
+func (m *MarketWebsocketManager) sendLocked(conn *websocket.Conn, msg WSMessage) {
+	c, ok := m.clients[conn]
+	if !ok {
+		return
+	}
+	select {
+	case c.send <- msg:
+	default:
+		log.Printf("websocket client too slow, dropping connection")
+		m.removeLocked(conn)
+	}
+}
+
+// StartTickerSubscription broadcasts the last price of pairs to every client,
+// replacing any previous ticker stream. It returns immediately and keeps the
+// stream alive in the background.
+func (m *MarketWebsocketManager) StartTickerSubscription(pairs []string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m.clientsMu.Lock()
+	if m.cancelTicker != nil {
+		m.cancelTicker()
+	}
+	m.cancelTicker = cancel
+	m.clientsMu.Unlock()
+
+	go keepStream(ctx, "ticker", func(onEvent func()) (chan struct{}, chan struct{}, error) {
+		return gobinance.WsCombinedMarketStatServe(pairs, func(event *gobinance.WsMarketStatEvent) {
+			onEvent()
+			price, err := strconv.ParseFloat(event.LastPrice, 64)
+			if err != nil {
+				return
+			}
+			m.Broadcast(WSMessage{Type: "TICKER", Pair: event.Symbol, Price: &price})
+		}, func(err error) {
+			log.Printf("Binance ticker stream: %v", err)
+		})
+	})
+}
+
+// SubscribeCandles streams the candles of a pair and timeframe to conn,
+// replacing what it watched before. Other clients are not affected.
+func (m *MarketWebsocketManager) SubscribeCandles(conn *websocket.Conn, pair, timeframe string) {
+	key := candleKey{pair: pair, timeframe: timeframe}
+
+	m.clientsMu.Lock()
+	defer m.clientsMu.Unlock()
+
+	if _, ok := m.clients[conn]; !ok {
+		return
+	}
+	if current, ok := m.watching[conn]; ok && current == key {
+		return
+	}
+	m.unwatchLocked(conn)
+	m.watching[conn] = key
+
+	if stream, ok := m.candles[key]; ok {
+		stream.clients[conn] = true
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &candleStream{cancel: cancel, clients: map[*websocket.Conn]bool{conn: true}}
+	m.candles[key] = stream
+	go keepStream(ctx, "candle "+pair+" "+timeframe, m.connectCandles(key, func(candle model.Candle) {
+		m.sendCandle(stream, key, candle)
+	}))
+}
+
+// unwatchLocked removes conn from its candle stream and closes the stream when
+// nobody else watches it.
+func (m *MarketWebsocketManager) unwatchLocked(conn *websocket.Conn) {
+	key, ok := m.watching[conn]
+	if !ok {
+		return
+	}
+	delete(m.watching, conn)
+
+	stream := m.candles[key]
+	delete(stream.clients, conn)
+	if len(stream.clients) == 0 {
+		stream.cancel()
+		delete(m.candles, key)
+	}
+}
+
+func (m *MarketWebsocketManager) sendCandle(stream *candleStream, key candleKey, candle model.Candle) {
+	m.clientsMu.Lock()
+	defer m.clientsMu.Unlock()
+	for conn := range stream.clients {
+		m.sendLocked(conn, WSMessage{Type: "CANDLE", Pair: key.pair, Timeframe: key.timeframe, Data: candle})
+	}
+}
+
+func connectBinanceCandles(key candleKey, onCandle func(model.Candle)) streamConnector {
+	return func(onEvent func()) (chan struct{}, chan struct{}, error) {
+		return gobinance.WsKlineServe(key.pair, key.timeframe, func(event *gobinance.WsKlineEvent) {
+			onEvent()
+			onCandle(exbinance.CandleFromWsKline(key.pair, event.Kline))
+		}, func(err error) {
+			log.Printf("Binance candle stream %s %s: %v", key.pair, key.timeframe, err)
+		})
+	}
+}
+
+// keepStream reconnects a stream until ctx is cancelled. Binance closes every
+// connection after 24 hours at the latest.
+func keepStream(ctx context.Context, name string, connect streamConnector) {
+	// go-binance calls onEvent from its read loop, so the reset is only a flag.
+	var received atomic.Bool
+	ba := &backoff.Backoff{Min: 500 * time.Millisecond, Max: 30 * time.Second}
+
+	for ctx.Err() == nil {
+		done, stop, err := connect(func() { received.Store(true) })
+		if err != nil {
+			log.Printf("Binance %s stream: connect: %v", name, err)
+		} else {
+			select {
+			case <-ctx.Done():
+				close(stop)
+				return
+			case <-done:
+			}
+		}
+
+		if received.Swap(false) {
+			ba.Reset()
+		}
 		select {
-		case c.send <- msg:
-		default:
-			log.Printf("websocket client too slow, dropping connection")
-			m.removeLocked(conn)
+		case <-ctx.Done():
+			return
+		case <-time.After(ba.Duration()):
 		}
 	}
-}
-
-func (m *MarketWebsocketManager) StartTickerSubscription(pairs []string) {
-	m.streamMu.Lock()
-	defer m.streamMu.Unlock()
-
-	if m.tickerStopC != nil {
-		close(m.tickerStopC)
-		m.tickerStopC = nil
-	}
-
-	_, stopC, err := gobinance.WsCombinedMarketStatServe(pairs,
-		func(event *gobinance.WsMarketStatEvent) {
-			price := 0.0
-			if p, err := strconv.ParseFloat(event.LastPrice, 64); err == nil {
-				price = p
-			}
-
-			m.Broadcast(WSMessage{
-				Type:  "TICKER",
-				Pair:  event.Symbol,
-				Price: &price,
-			})
-		},
-		func(err error) {
-			log.Printf("Lỗi Binance Ticker WS: %v", err)
-		},
-	)
-
-	if err != nil {
-		log.Printf("Không thể khởi tạo Ticker Subscription: %v", err)
-		return
-	}
-
-	m.tickerStopC = stopC
-}
-
-func (m *MarketWebsocketManager) StartCandleSubscription(pair, timeframe string) {
-	m.streamMu.Lock()
-	defer m.streamMu.Unlock()
-
-	if m.activePair == pair && m.activeTime == timeframe && m.candleStopC != nil {
-		return
-	}
-
-	if m.candleStopC != nil {
-		close(m.candleStopC)
-		m.candleStopC = nil
-	}
-
-	m.activePair = pair
-	m.activeTime = timeframe
-
-	_, stopC, err := gobinance.WsKlineServe(pair, timeframe,
-		func(event *gobinance.WsKlineEvent) {
-			candle := exbinance.CandleFromWsKline(pair, event.Kline)
-
-			m.Broadcast(WSMessage{
-				Type: "CANDLE",
-				Pair: pair,
-				Data: candle,
-			})
-		},
-		func(err error) {
-			log.Printf("Lỗi Binance Candle WS: %v", err)
-		},
-	)
-
-	if err != nil {
-		log.Printf("Không thể khởi tạo Candle Subscription: %v", err)
-		return
-	}
-
-	m.candleStopC = stopC
 }

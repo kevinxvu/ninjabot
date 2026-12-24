@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gorilla/websocket"
+	"github.com/rodrigo-brito/ninjabot/exchange"
 	serverws "github.com/rodrigo-brito/ninjabot/server/ws"
 )
 
@@ -42,8 +43,12 @@ func (h *Handler) HandleMarketWebsocket(w http.ResponseWriter, r *http.Request) 
 			break
 		}
 
-		if msg.Action == "SUBSCRIBE_CANDLE" && msg.Pair != "" && msg.Timeframe != "" {
-			h.wsManager.StartCandleSubscription(strings.ToUpper(msg.Pair), msg.Timeframe)
+		if msg.Action == "SUBSCRIBE_CANDLE" {
+			pair := strings.ToUpper(msg.Pair)
+			asset, _ := exchange.SplitAssetQuote(pair)
+			if _, ok := timeframeDuration(msg.Timeframe); ok && asset != "" {
+				h.wsManager.SubscribeCandles(conn, pair, msg.Timeframe)
+			}
 		}
 	}
 }

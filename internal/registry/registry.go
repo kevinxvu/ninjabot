@@ -11,6 +11,8 @@ type StrategyConfig struct {
 	Timeframe  string
 	FastPeriod int
 	SlowPeriod int
+	FibPivot   int
+	FibLevel   float64
 }
 
 // Factory is a constructor function that builds a Strategy from a StrategyConfig.

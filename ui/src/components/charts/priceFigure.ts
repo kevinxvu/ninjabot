@@ -77,7 +77,14 @@ function sessionEventMarks(events: SessionEvent[]) {
     const x = formatPlotlyLocalDate(event.created_at);
     const isStop = event.type === 'STOP';
     const isStart = event.type === 'START' || event.type === 'RESUME';
-    const color = isStop ? CHART_COLORS.orange : isStart ? CHART_COLORS.up : CHART_COLORS.indigo;
+    const color =
+      event.type === 'ERROR'
+        ? CHART_COLORS.down
+        : isStop
+          ? CHART_COLORS.orange
+          : isStart
+            ? CHART_COLORS.up
+            : CHART_COLORS.indigo;
 
     shapes.push({
       type: 'line',

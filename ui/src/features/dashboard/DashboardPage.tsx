@@ -25,20 +25,20 @@ export function DashboardPage() {
   const candles = useAsync(`candles:${pair}:${timeframe}`, () =>
     marketApi.getCandles(pair, timeframe).then((data) => data ?? []),
   );
-  const { mutate: mutateCandles } = candles;
+  const { mutate: mutateCandles, reload: reloadCandles } = candles;
 
   const handleSocketMessage = useCallback(
     (message: MarketSocketMessage) => {
       if (message.type === 'TICKER') {
         setLiveTickers((prev) => ({ ...prev, [message.pair]: message.price }));
-      } else if (message.type === 'CANDLE' && message.pair === pair) {
+      } else if (message.type === 'CANDLE' && message.pair === pair && message.timeframe === timeframe) {
         mutateCandles((prev) => upsertCandle<MarketCandle>(prev ?? [], message.data));
       }
     },
-    [pair, mutateCandles],
+    [pair, timeframe, mutateCandles],
   );
 
-  useMarketSocket({ pair, timeframe, onMessage: handleSocketMessage });
+  useMarketSocket({ pair, timeframe, onMessage: handleSocketMessage, onReconnect: reloadCandles });
 
   const prices = { ...tickers.data, ...liveTickers };
   const candleError = candles.error ? `Could not load candle data for ${pair} (${timeframe}).` : null;

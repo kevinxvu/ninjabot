@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	exbinance "github.com/rodrigo-brito/ninjabot/exchange/binance"
@@ -22,15 +23,19 @@ type Server struct {
 }
 
 func NewServer(chart *plot.Chart, cfg Config) (*Server, error) {
-	exc, err := exbinance.NewBinance(context.Background(), exbinance.WithBinanceCredentials(cfg.APIKey, cfg.APISecret))
+	connect := func() (*exbinance.Binance, error) {
+		return exbinance.NewBinance(context.Background(), exbinance.WithBinanceCredentials(cfg.APIKey, cfg.APISecret))
+	}
+	exc, err := connect()
 	if err != nil {
-		// Keep serving: endpoints that need Binance answer 503.
+		// Keep serving: endpoints that need Binance answer 503 until the
+		// background retry succeeds.
 		fmt.Printf("Warning: Could not connect to Binance: %v\n", err)
 	}
 	wsManager := serverws.NewMarketWebsocketManager()
 
 	defaultPairs := []string{"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"}
-	go wsManager.StartTickerSubscription(defaultPairs)
+	wsManager.StartTickerSubscription(defaultPairs)
 
 	pairsData := make(map[string]serverhandler.PairInfo)
 	fileData, err := os.ReadFile("exchange/pairs.json")
@@ -46,7 +51,8 @@ func NewServer(chart *plot.Chart, cfg Config) (*Server, error) {
 	if exc != nil {
 		isTrading = exc.IsTrading
 	}
-	pairsData = tradablePairs(pairsData, isTrading)
+	allPairs := pairsData
+	pairsData = tradablePairs(allPairs, isTrading)
 
 	dbStorage, err := storagesqlite.FromSQL(sqlite.Open(cfg.DBPath), &gorm.Config{})
 	if err != nil {
@@ -54,8 +60,29 @@ func NewServer(chart *plot.Chart, cfg Config) (*Server, error) {
 	}
 
 	h := serverhandler.New(chart, exc, wsManager, pairsData, dbStorage)
+	if exc == nil {
+		go func() {
+			exc := retryConnect(connect)
+			h.SetExchange(exc, tradablePairs(allPairs, exc.IsTrading))
+		}()
+	}
 
 	return &Server{handler: h}, nil
+}
+
+// retryConnect calls connect until it succeeds, e.g. when the machine booted
+// before its network was up.
+func retryConnect(connect func() (*exbinance.Binance, error)) *exbinance.Binance {
+	const maxDelay = time.Minute
+	for delay := 5 * time.Second; ; delay = min(delay*2, maxDelay) {
+		time.Sleep(delay)
+		exc, err := connect()
+		if err == nil {
+			fmt.Println("Connected to Binance")
+			return exc
+		}
+		fmt.Printf("Warning: Still no connection to Binance: %v\n", err)
+	}
 }
 
 func (s *Server) Start(ctx context.Context, port int) error {

@@ -108,7 +108,7 @@ func (e *CrossEMA) OnCandle(df *ninjabot.Dataframe, broker service.Broker) {
 		return
 	}
 
-	if quotePosition >= 10 && // minimum quote position to trade
+	if quotePosition >= minOrderQuote(df.Pair) && // minimum quote position to trade
 		df.Metadata[fastKey].Crossover(df.Metadata[slowKey]) { // trade signal (EMA > SMA)
 
 		_, err := broker.CreateOrderMarketQuote(ninjabot.SideTypeBuy, df.Pair, quotePosition)

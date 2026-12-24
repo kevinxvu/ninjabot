@@ -18,6 +18,10 @@ export interface Order {
   fee?: number;
   created_at?: Timestamp;
   updated_at?: Timestamp;
+  /** When a realtime signal was raised (candle close); created_at is the candle's open time. */
+  signal_at?: Timestamp;
+  /** What closed the position when it was not the strategy's own exit signal. */
+  reason?: 'stop_loss' | 'take_profit' | string;
   session_id?: string;
 }
 
@@ -70,13 +74,14 @@ export interface TimeValue {
   value: number;
 }
 
-export type SessionEventType = 'START' | 'STOP' | 'RESUME';
+export type SessionEventType = 'START' | 'STOP' | 'RESUME' | 'ERROR';
 
 export interface SessionEvent {
   id?: number;
   session_id?: string;
   type: SessionEventType | string;
   created_at: Timestamp;
+  message?: string;
 }
 
 export interface ChartData {
@@ -186,7 +191,7 @@ export interface BacktestSummary {
 
 // ---- Realtime signals ----
 
-export type SessionStatus = 'running' | 'stopped' | string;
+export type SessionStatus = 'running' | 'stopped' | 'error' | string;
 
 export interface WalletBalance {
   asset: string;
@@ -207,10 +212,23 @@ export interface SignalSession {
   /** EMA periods for emacross sessions (0 means the strategy default; older sessions). */
   fast_period?: number;
   slow_period?: number;
+  fib_pivot?: number;
+  fib_level?: number;
+  /** Trading fee per order in percent. */
+  fee_pct?: number;
+  /** Percent from the average entry price; 0 when disabled. */
+  stop_loss_pct?: number;
+  take_profit_pct?: number;
+  /** The server restarts the session after a restart or a failure. */
+  auto_resume?: boolean;
+  /** Why the bot failed; empty otherwise. */
+  error?: string;
   /** Sends a Telegram message on each BUY/SELL signal (see TelegramSettings). */
   telegram_alerts?: boolean;
   created_at: Timestamp;
   updated_at: Timestamp;
+  /** Null while running and for sessions stopped by older builds. */
+  stopped_at?: Timestamp | null;
   orders?: Order[] | null;
   events?: SessionEvent[] | null;
   balances?: WalletBalance[];
@@ -232,6 +250,8 @@ export interface SessionStats {
   /** Orders that realized a profit or loss. */
   closed_trades: number;
   wins: number;
+  /** Total trading fees paid. */
+  fees: number;
   /** Ratio, null without closed trades. */
   win_rate: number | null;
 }
@@ -244,6 +264,11 @@ export interface StartSignalRequest {
   initial_amount: number;
   fast_period: number;
   slow_period: number;
+  fib_pivot: number;
+  fib_level: number;
+  fee_pct: number;
+  stop_loss_pct: number;
+  take_profit_pct: number;
   telegram_alerts?: boolean;
 }
 
@@ -279,6 +304,6 @@ export interface TelegramSettingsRequest {
 
 export type MarketSocketMessage =
   | { type: 'TICKER'; pair: string; price: number }
-  | { type: 'CANDLE'; pair: string; data: MarketCandle }
+  | { type: 'CANDLE'; pair: string; timeframe: string; data: MarketCandle }
   | { type: 'ORDER'; pair: string; session_id: string; data: Order }
   | { type: 'ERROR'; session_id: string; data: string };

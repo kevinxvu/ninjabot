@@ -82,6 +82,13 @@ func (s *SQL) Orders(filters ...storage.OrderFilter) ([]*model.Order, error) {
 	}), nil
 }
 
+// OrdersBySession returns the orders of a session.
+func (s *SQL) OrdersBySession(sessionID string) ([]*model.Order, error) {
+	var orders []*model.Order
+	err := s.db.Where("session_id = ?", sessionID).Find(&orders).Error
+	return orders, err
+}
+
 // CreateSession creates a new session in the database
 func (s *SQL) CreateSession(session *model.Session) error {
 	return s.db.Create(session).Error
@@ -90,6 +97,27 @@ func (s *SQL) CreateSession(session *model.Session) error {
 // UpdateSession updates an existing session
 func (s *SQL) UpdateSession(session *model.Session) error {
 	return s.db.Save(session).Error
+}
+
+// SetSessionTelegramAlerts turns the Telegram alerts of a session on or off.
+func (s *SQL) SetSessionTelegramAlerts(id string, enabled bool) error {
+	return s.setSessionField(id, "telegram_alerts", enabled)
+}
+
+// SetSessionLastActive records that the session's bot was running at the given time.
+func (s *SQL) SetSessionLastActive(id string, at time.Time) error {
+	return s.setSessionField(id, "last_active_at", at)
+}
+
+func (s *SQL) setSessionField(id, column string, value any) error {
+	result := s.db.Model(&model.Session{}).Where("id = ?", id).UpdateColumn(column, value)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("session %s: %w", id, storage.ErrNotFound)
+	}
+	return nil
 }
 
 // GetSessionsByType returns all sessions of a specific type with their orders.

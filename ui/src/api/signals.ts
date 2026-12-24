@@ -10,6 +10,8 @@ export const signalsApi = {
 
   getChart: (id: string) => api.get<ChartData>(`${BASE}/${id}/chart`),
 
+  historyCsvUrl: (id: string) => `${BASE}/${id}/history`,
+
   start: (payload: StartSignalRequest) => api.post<SignalSession>(`${BASE}/start`, payload),
 
   stop: (id: string) => api.post(`${BASE}/${id}/stop`),

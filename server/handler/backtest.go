@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -67,11 +68,10 @@ func (h *Handler) HandleBacktest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Force timeframe based on strategy
+	if fixed := fixedTimeframe(req.Strategy); fixed != "" {
+		req.Timeframe = fixed
+	}
 	switch req.Strategy {
-	case "ocosell", "dca":
-		req.Timeframe = "1d"
-	case "trailingstop", "turtle", "fibonacci":
-		req.Timeframe = "4h"
 	case "supertrend", "rsipullback", "squeeze":
 		if req.Timeframe == "" {
 			req.Timeframe = "4h"
@@ -127,18 +127,8 @@ func (h *Handler) HandleBacktest(w http.ResponseWriter, r *http.Request) {
 
 	// Validate Fibonacci parameters if strategy is fibonacci
 	if req.Strategy == "fibonacci" {
-		if req.FibPivot <= 0 {
-			req.FibPivot = strategies.FibDefaultPivot
-		}
-		if req.FibLevel <= 0 {
-			req.FibLevel = strategies.FibDefaultLevel
-		}
-		if req.FibPivot < 2 || req.FibPivot > 10 {
-			writeJSON(w, http.StatusBadRequest, backtestResponse{Error: "fib_pivot must be between 2 and 10"})
-			return
-		}
-		if req.FibLevel != 0.5 && req.FibLevel != 0.618 {
-			writeJSON(w, http.StatusBadRequest, backtestResponse{Error: "fib_level must be 0.5 or 0.618"})
+		if err := normalizeFib(&req.FibPivot, &req.FibLevel); err != nil {
+			writeJSON(w, http.StatusBadRequest, backtestResponse{Error: err.Error()})
 			return
 		}
 	}
@@ -292,6 +282,35 @@ func (h *Handler) runBacktest(ctx context.Context, req backtestRequest, pairs []
 	h.summaryJSON = summary
 	h.mu.Unlock()
 
+	return nil
+}
+
+// fixedTimeframe returns the only timeframe a strategy runs on, or "" when it
+// accepts any.
+func fixedTimeframe(strategyName string) string {
+	switch strategyName {
+	case "ocosell", "dca":
+		return "1d"
+	case "trailingstop", "turtle", "fibonacci":
+		return "4h"
+	}
+	return ""
+}
+
+// normalizeFib fills the Fibonacci defaults and validates the parameters.
+func normalizeFib(pivot *int, level *float64) error {
+	if *pivot <= 0 {
+		*pivot = strategies.FibDefaultPivot
+	}
+	if *level <= 0 {
+		*level = strategies.FibDefaultLevel
+	}
+	if *pivot < 2 || *pivot > 10 {
+		return errors.New("fib_pivot must be between 2 and 10")
+	}
+	if *level != 0.5 && *level != 0.618 {
+		return errors.New("fib_level must be 0.5 or 0.618")
+	}
 	return nil
 }
 

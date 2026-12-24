@@ -8,6 +8,8 @@ export interface StrategyDefinition {
   fixedTimeframe?: string;
   /** Preselected in the backtest form for strategies that accept any timeframe. */
   recommendedTimeframe?: string;
+  /** Places its own stop-loss and take-profit, so realtime sessions cannot add another. */
+  ownExits?: boolean;
   /** Short style label shown next to the name, e.g. "Trend following". */
   style: string;
   /** One-sentence explanation for tooltips and the setup form. */
@@ -77,6 +79,7 @@ export const STRATEGIES: StrategyDefinition[] = [
     label: 'OCO Sell (Stochastic)',
     params: 'none',
     fixedTimeframe: '1d',
+    ownExits: true,
     style: 'Swing / mean reversion',
     summary: 'Buys when the Stochastic turns up and immediately sets a +10% take-profit and a -5% stop-loss.',
     entry: 'On a daily close, Stochastic %K (8, 3, 3) crosses above %D.',
@@ -92,7 +95,7 @@ export const STRATEGIES: StrategyDefinition[] = [
       'Very calm markets: neither level is reached for a long time',
     ],
     tip: 'Each closed trade should show about +10% or -5%, minus the fees. Profit depends on win rate: above ~34% wins is profitable before fees.',
-    realtime: false,
+    realtime: true,
     recommendedDays: 365,
   },
   {
@@ -136,7 +139,7 @@ export const STRATEGIES: StrategyDefinition[] = [
       'You want quick exits: waiting for a 20-candle low gives back part of the gain',
     ],
     tip: 'Expect a low win rate with a few large winners; payoff and profit factor matter more than win rate.',
-    realtime: false,
+    realtime: true,
     recommendedDays: 180,
   },
   {
@@ -144,6 +147,7 @@ export const STRATEGIES: StrategyDefinition[] = [
     label: 'Fibonacci Pullback',
     params: 'fib',
     fixedTimeframe: '4h',
+    ownExits: true,
     style: 'Pullback in a trend',
     summary:
       'Buys a pullback to the 0.5 or 0.618 Fibonacci retracement of the latest up-leg, with a target at the swing high and a stop at 0.786.',
@@ -160,7 +164,7 @@ export const STRATEGIES: StrategyDefinition[] = [
       'Sharp V-shaped moves that never pull back to the entry level',
     ],
     tip: 'The chart draws the levels of the leg known at each candle: they stay flat while the leg holds, step up on a new high and disappear when the swing low breaks. Entries are strict: expect few trades and compare 0.5 with 0.618.',
-    realtime: false,
+    realtime: true,
     recommendedDays: 180,
   },
   {
@@ -183,7 +187,7 @@ export const STRATEGIES: StrategyDefinition[] = [
       'You want a small fixed loss: 3 ATR can be far from the entry',
     ],
     tip: 'Works on any timeframe; start with 4h. The line is green while the strategy wants to hold and red while it stays out.',
-    realtime: false,
+    realtime: true,
     recommendedDays: 365,
   },
   {
@@ -205,7 +209,7 @@ export const STRATEGIES: StrategyDefinition[] = [
       'Explosive rallies: RSI 65 is reached early and the rest of the move is missed',
     ],
     tip: 'Needs 201 candles before the first trade: about 34 days on 4h, 7 months on 1d. Closes below the EMA cause many small losses, so judge it by profit factor, not win rate.',
-    realtime: false,
+    realtime: true,
     recommendedDays: 365,
   },
   {
@@ -229,7 +233,7 @@ export const STRATEGIES: StrategyDefinition[] = [
       'Weak breakouts that fall straight back into the range',
     ],
     tip: 'Expect few trades. Use a long history (or a shorter timeframe) before judging the result.',
-    realtime: false,
+    realtime: true,
     recommendedDays: 365,
   },
 ];

@@ -11,10 +11,10 @@ import (
 	"github.com/rodrigo-brito/ninjabot/model"
 )
 
-func TestPaperWallet_ValidateFunds(t *testing.T) {
+func TestPaperWallet_Funds(t *testing.T) {
 	t.Run("simple lock limit", func(t *testing.T) {
 		wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("USDT", 100))
-		err := wallet.validateFunds(model.SideTypeBuy, "BTCUSDT", 1, 100, false)
+		_, err := wallet.CreateOrderLimit(model.SideTypeBuy, "BTCUSDT", 1, 100)
 		require.NoError(t, err)
 		require.Equal(t, 0.0, wallet.assets["USDT"].Free)
 		require.Equal(t, 100.0, wallet.assets["USDT"].Lock)
@@ -25,7 +25,7 @@ func TestPaperWallet_ValidateFunds(t *testing.T) {
 	t.Run("simple buy market", func(t *testing.T) {
 		wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("USDT", 100))
 		wallet.lastCandle["BTCUSDT"] = model.Candle{Pair: "BTCUSDT", Close: 100}
-		err := wallet.validateFunds(model.SideTypeBuy, "BTCUSDT", 1, 100, true)
+		_, err := wallet.CreateOrderMarket(model.SideTypeBuy, "BTCUSDT", 1)
 		require.NoError(t, err)
 		require.Equal(t, 0.0, wallet.assets["USDT"].Free)
 		require.Equal(t, 0.0, wallet.assets["USDT"].Lock)
@@ -36,7 +36,7 @@ func TestPaperWallet_ValidateFunds(t *testing.T) {
 	t.Run("simple short market", func(t *testing.T) {
 		wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("USDT", 100))
 		wallet.lastCandle["BTCUSDT"] = model.Candle{Pair: "BTCUSDT", Close: 100}
-		err := wallet.validateFunds(model.SideTypeSell, "BTCUSDT", 1, 100, true)
+		_, err := wallet.CreateOrderMarket(model.SideTypeSell, "BTCUSDT", 1)
 		require.NoError(t, err)
 		require.Equal(t, 0.0, wallet.assets["USDT"].Free)
 		require.Equal(t, 0.0, wallet.assets["USDT"].Lock)
@@ -46,7 +46,7 @@ func TestPaperWallet_ValidateFunds(t *testing.T) {
 
 	t.Run("simple short limit", func(t *testing.T) {
 		wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("USDT", 100))
-		err := wallet.validateFunds(model.SideTypeSell, "BTCUSDT", 1, 100, false)
+		_, err := wallet.CreateOrderLimit(model.SideTypeSell, "BTCUSDT", 1, 100)
 		require.NoError(t, err)
 		require.Equal(t, 0.0, wallet.assets["USDT"].Free)
 		require.Equal(t, 100.0, wallet.assets["USDT"].Lock)
@@ -58,11 +58,12 @@ func TestPaperWallet_ValidateFunds(t *testing.T) {
 		wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("BTC", 1), WithPaperAsset("USDT", 100))
 		wallet.avgLongPrice["BTCUSDT"] = 100
 
-		err := wallet.validateFunds(model.SideTypeSell, "BTCUSDT", 2, 100, true)
+		wallet.lastCandle["BTCUSDT"] = model.Candle{Pair: "BTCUSDT", Close: 100}
+		_, err := wallet.CreateOrderMarket(model.SideTypeSell, "BTCUSDT", 2)
 		require.NoError(t, err)
-		require.Equal(t, 0.0, wallet.assets["USDT"].Free)
+		require.Equal(t, 100.0, wallet.assets["USDT"].Free)
 		require.Equal(t, 0.0, wallet.assets["USDT"].Lock)
-		require.Equal(t, -2.0, wallet.assets["BTC"].Free)
+		require.Equal(t, -1.0, wallet.assets["BTC"].Free)
 		require.Equal(t, 0.0, wallet.assets["BTC"].Lock)
 	})
 
@@ -70,7 +71,8 @@ func TestPaperWallet_ValidateFunds(t *testing.T) {
 		wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("BTC", -1), WithPaperAsset("USDT", 100))
 		wallet.avgShortPrice["BTCUSDT"] = 100
 
-		err := wallet.validateFunds(model.SideTypeBuy, "BTCUSDT", 2, 150, true)
+		wallet.lastCandle["BTCUSDT"] = model.Candle{Pair: "BTCUSDT", Close: 150}
+		_, err := wallet.CreateOrderMarket(model.SideTypeBuy, "BTCUSDT", 2)
 		require.NoError(t, err)
 		require.Equal(t, 0.0, wallet.assets["USDT"].Free)
 		require.Equal(t, 0.0, wallet.assets["USDT"].Lock)
@@ -156,7 +158,7 @@ func TestPaperWallet_OrderLimit(t *testing.T) {
 		require.Equal(t, 80.0, wallet.assets["USDT"].Lock)
 
 		// should execute two orders and keep one pending
-		wallet.OnCandle(model.Candle{Pair: "BTCUSDT", Close: 15})
+		wallet.OnCandle(model.Candle{Pair: "BTCUSDT", Close: 15, Low: 15})
 		require.Equal(t, 20.0, wallet.assets["USDT"].Free)
 		require.Equal(t, 10.0, wallet.assets["USDT"].Lock)
 		require.Equal(t, 0.0, wallet.assets["BTC"].Lock)
@@ -176,7 +178,7 @@ func TestPaperWallet_OrderLimit(t *testing.T) {
 		require.Equal(t, 0.0, wallet.assets["BTC"].Free)
 		require.Equal(t, 2.0, wallet.assets["BTC"].Lock)
 
-		wallet.OnCandle(model.Candle{Pair: "BTCUSDT", Close: 50, High: 50})
+		wallet.OnCandle(model.Candle{Pair: "BTCUSDT", Close: 50, High: 50, Low: 50})
 		require.Equal(t, 0.0, wallet.assets["BTC"].Free)
 		require.Equal(t, 0.0, wallet.assets["BTC"].Lock)
 		require.Equal(t, 100.0, wallet.assets["USDT"].Free)
@@ -664,4 +666,160 @@ func TestPaperWallet_OCOCandleReachesBothLegs(t *testing.T) {
 			require.Equal(t, tc.wantQuote, quote)
 		})
 	}
+}
+
+// flat is a complete candle that traded at a single price.
+func flat(price float64) model.Candle {
+	return model.Candle{Pair: "BTCUSDT", Open: price, High: price, Low: price, Close: price, Complete: true}
+}
+
+func requireWallet(t *testing.T, wallet *PaperWallet, asset, quote, equity float64) {
+	t.Helper()
+	require.Equal(t, assetInfo{Free: asset}, *wallet.assets["BTC"])
+	require.Equal(t, assetInfo{Free: quote}, *wallet.assets["USDT"])
+	require.Equal(t, equity, wallet.equityValues[len(wallet.equityValues)-1].Value)
+	require.Empty(t, wallet.locks)
+}
+
+func TestPaperWallet_Short(t *testing.T) {
+	newWallet := func(btc float64) *PaperWallet {
+		wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("USDT", 1000), WithPaperAsset("BTC", btc))
+		wallet.OnCandle(flat(100))
+		return wallet
+	}
+
+	t.Run("selling more than held shorts only the excess", func(t *testing.T) {
+		wallet := newWallet(1)
+		_, err := wallet.CreateOrderMarket(model.SideTypeSell, "BTCUSDT", 2)
+		require.NoError(t, err)
+		wallet.OnCandle(flat(100))
+		requireWallet(t, wallet, -1, 1000, 1100)
+	})
+
+	t.Run("partial cover returns only the covered part", func(t *testing.T) {
+		wallet := newWallet(0)
+		_, err := wallet.CreateOrderMarket(model.SideTypeSell, "BTCUSDT", 2)
+		require.NoError(t, err)
+		_, err = wallet.CreateOrderMarket(model.SideTypeBuy, "BTCUSDT", 1)
+		require.NoError(t, err)
+		wallet.OnCandle(flat(100))
+		requireWallet(t, wallet, -1, 900, 1000)
+	})
+
+	t.Run("enter and cover with limit orders", func(t *testing.T) {
+		wallet := newWallet(0)
+		_, err := wallet.CreateOrderLimit(model.SideTypeSell, "BTCUSDT", 2, 110)
+		require.NoError(t, err)
+		wallet.OnCandle(flat(110))
+		requireWallet(t, wallet, -2, 780, 1000)
+
+		_, err = wallet.CreateOrderLimit(model.SideTypeBuy, "BTCUSDT", 2, 90)
+		require.NoError(t, err)
+		wallet.OnCandle(flat(90))
+		requireWallet(t, wallet, 0, 1040, 1040)
+	})
+}
+
+func TestPaperWallet_Cancel(t *testing.T) {
+	newWallet := func() *PaperWallet {
+		wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("USDT", 1000), WithPaperAsset("BTC", 1))
+		wallet.OnCandle(flat(100))
+		return wallet
+	}
+
+	t.Run("buy while a sell is pending", func(t *testing.T) {
+		wallet := newWallet()
+		buy, err := wallet.CreateOrderLimit(model.SideTypeBuy, "BTCUSDT", 1, 90)
+		require.NoError(t, err)
+		_, err = wallet.CreateOrderLimit(model.SideTypeSell, "BTCUSDT", 1, 120)
+		require.NoError(t, err)
+
+		require.NoError(t, wallet.Cancel(buy))
+		require.Equal(t, assetInfo{Free: 1000}, *wallet.assets["USDT"])
+		require.Equal(t, assetInfo{Lock: 1}, *wallet.assets["BTC"])
+	})
+
+	t.Run("twice releases the funds once", func(t *testing.T) {
+		wallet := newWallet()
+		buy, err := wallet.CreateOrderLimit(model.SideTypeBuy, "BTCUSDT", 1, 90)
+		require.NoError(t, err)
+
+		require.NoError(t, wallet.Cancel(buy))
+		require.ErrorIs(t, wallet.Cancel(buy), xch.ErrOrderNotOpen)
+		require.Equal(t, assetInfo{Free: 1000}, *wallet.assets["USDT"])
+	})
+
+	t.Run("filled order", func(t *testing.T) {
+		wallet := newWallet()
+		order, err := wallet.CreateOrderMarket(model.SideTypeBuy, "BTCUSDT", 1)
+		require.NoError(t, err)
+		require.ErrorIs(t, wallet.Cancel(order), xch.ErrOrderNotOpen)
+		require.Equal(t, assetInfo{Free: 900}, *wallet.assets["USDT"])
+	})
+
+	t.Run("unknown order", func(t *testing.T) {
+		require.ErrorIs(t, newWallet().Cancel(model.Order{ExchangeID: 99}), xch.ErrOrderNotFound)
+	})
+
+	t.Run("one OCO leg cancels both", func(t *testing.T) {
+		wallet := newWallet()
+		legs, err := wallet.CreateOrderOCO(model.SideTypeSell, "BTCUSDT", 1, 120, 80, 80)
+		require.NoError(t, err)
+		require.NoError(t, wallet.Cancel(legs[0]))
+
+		wallet.OnCandle(flat(80))
+		for _, leg := range legs {
+			order, err := wallet.Order("BTCUSDT", leg.ExchangeID)
+			require.NoError(t, err)
+			require.Equal(t, model.OrderStatusTypeCanceled, order.Status)
+		}
+		requireWallet(t, wallet, 1, 1000, 1080)
+	})
+}
+
+func TestPaperWallet_BuyFills(t *testing.T) {
+	newWallet := func() *PaperWallet {
+		wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("USDT", 1000))
+		wallet.OnCandle(flat(100))
+		return wallet
+	}
+
+	t.Run("limit fills when the low reaches it", func(t *testing.T) {
+		wallet := newWallet()
+		order, err := wallet.CreateOrderLimit(model.SideTypeBuy, "BTCUSDT", 1, 90)
+		require.NoError(t, err)
+
+		wallet.OnCandle(model.Candle{Pair: "BTCUSDT", Open: 100, High: 100, Low: 91, Close: 95})
+		order, err = wallet.Order("BTCUSDT", order.ExchangeID)
+		require.NoError(t, err)
+		require.Equal(t, model.OrderStatusTypeNew, order.Status)
+
+		wallet.OnCandle(model.Candle{Pair: "BTCUSDT", Open: 95, High: 100, Low: 85, Close: 95, Complete: true})
+		requireWallet(t, wallet, 1, 910, 1005)
+	})
+
+	t.Run("OCO stop above the market", func(t *testing.T) {
+		wallet := newWallet()
+		_, err := wallet.CreateOrderOCO(model.SideTypeBuy, "BTCUSDT", 1, 90, 120, 120)
+		require.NoError(t, err)
+		require.Equal(t, assetInfo{Free: 880, Lock: 120}, *wallet.assets["USDT"])
+
+		wallet.OnCandle(flat(100))
+		require.False(t, wallet.orders[0].Status == model.OrderStatusTypeFilled)
+		wallet.OnCandle(flat(125))
+		requireWallet(t, wallet, 1, 880, 1005)
+	})
+}
+
+func TestPaperWallet_StopRecordsExecutedPrice(t *testing.T) {
+	wallet := NewPaperWallet(context.Background(), "USDT", WithPaperAsset("BTC", 1))
+	wallet.OnCandle(flat(100))
+	legs, err := wallet.CreateOrderOCO(model.SideTypeSell, "BTCUSDT", 1, 120, 90, 88)
+	require.NoError(t, err)
+
+	wallet.OnCandle(flat(85))
+	order, err := wallet.Order("BTCUSDT", legs[1].ExchangeID)
+	require.NoError(t, err)
+	require.Equal(t, model.OrderStatusTypeFilled, order.Status)
+	require.Equal(t, 90.0, order.Price)
 }

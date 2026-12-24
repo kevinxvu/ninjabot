@@ -113,3 +113,9 @@ func TestRunStopsLiveBotOnCancel(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	require.Equal(t, processed, strat.candles.Load())
 }
+
+func TestPreloadLimit(t *testing.T) {
+	require.Equal(t, 110, PreloadLimit(22))
+	require.Equal(t, 999, PreloadLimit(400), "capped by the exchange")
+	require.Equal(t, 1200, PreloadLimit(1200), "never below the warmup")
+}

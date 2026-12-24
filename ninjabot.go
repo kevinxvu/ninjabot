@@ -94,6 +94,12 @@ func NewBot(ctx context.Context, settings model.Settings, exch service.Exchange,
 		}
 	}
 
+	// Simulated live bots replay the candles they missed while disconnected.
+	// Bots that trade real funds do not: they would act on outdated signals.
+	if bot.paperWallet != nil && !bot.backtest {
+		bot.dataFeed.EnableBackfill()
+	}
+
 	bot.orderController = order.NewController(ctx, exch, bot.storage, bot.orderFeed)
 
 	// WithNotifier may have run before the order controller existed.
@@ -364,6 +370,22 @@ func (n *NinjaBot) backtestCandles() {
 	}
 }
 
+const (
+	// preloadFactor multiplies the warmup period of live bots. Recursive
+	// indicators (EMA, RSI, ATR) start from a rough average and need several
+	// times their period to match the values of a longer history.
+	preloadFactor = 5
+	// maxPreload keeps the request, which includes the open candle, within
+	// Binance's limit of 1000.
+	maxPreload = 999
+)
+
+// PreloadLimit returns how many closed candles a live bot loads before it
+// starts trading a strategy with the given warmup period.
+func PreloadLimit(warmupPeriod int) int {
+	return max(warmupPeriod, min(warmupPeriod*preloadFactor, maxPreload))
+}
+
 // Before Ninjabot start, we need to load the necessary data to fill strategy indicators
 // Then, we need to get the time frame and warmup period to fetch the necessary candles
 func (n *NinjaBot) preload(ctx context.Context, pair string) error {
@@ -371,12 +393,18 @@ func (n *NinjaBot) preload(ctx context.Context, pair string) error {
 		return nil
 	}
 
-	candles, err := n.exchange.CandlesByLimit(ctx, pair, n.strategy.Timeframe(), n.strategy.WarmupPeriod())
+	candles, err := n.exchange.CandlesByLimit(ctx, pair, n.strategy.Timeframe(), PreloadLimit(n.strategy.WarmupPeriod()))
 	if err != nil {
 		return err
 	}
 
-	for _, candle := range candles {
+	// The extra history only feeds the indicators, so the equity curve still
+	// begins one warmup period before the start.
+	extra := max(len(candles)-n.strategy.WarmupPeriod(), 0)
+	for _, candle := range candles[:extra] {
+		n.strategiesControllers[pair].OnCandle(candle)
+	}
+	for _, candle := range candles[extra:] {
 		n.processCandle(candle)
 	}
 

@@ -71,7 +71,7 @@ func (e *OCOSell) OnCandle(df *model.Dataframe, broker service.Broker) {
 
 	// Buy up to 4000 quote per signal; smaller accounts use what they have.
 	buyAmount := math.Min(4000, quotePosition)
-	if buyAmount >= 10 && df.Metadata["stoch"].Crossover(df.Metadata["stoch_signal"]) {
+	if buyAmount >= minOrderQuote(df.Pair) && df.Metadata["stoch"].Crossover(df.Metadata["stoch_signal"]) {
 		size := buyAmount / closePrice
 		buy, err := broker.CreateOrderMarket(model.SideTypeBuy, df.Pair, size)
 		if err != nil {

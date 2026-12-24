@@ -28,7 +28,6 @@ const (
 	// still be bought; later the market is ranging, not pulling back.
 	fibMaxPullback = 20
 	fibStopLevel   = 0.786
-	fibMinOrder    = 10.0
 )
 
 // fibChartLevels are the retracements drawn on the price chart.
@@ -58,6 +57,19 @@ type Fibonacci struct {
 	mu sync.Mutex
 	// traded holds, per pair, the swing low time of the last leg bought.
 	traded map[string]time.Time
+	// lastBuy holds, per pair, the last entry of a previous run.
+	lastBuy map[string]time.Time
+}
+
+// RestoreLastBuy tells a resumed strategy when it last bought pair, so it does
+// not trade the same leg again.
+func (f *Fibonacci) RestoreLastBuy(pair string, at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lastBuy == nil {
+		f.lastBuy = make(map[string]time.Time)
+	}
+	f.lastBuy[pair] = at
 }
 
 // NewFibonacci returns a Fibonacci strategy whose swing lows are pivots with
@@ -229,7 +241,7 @@ func (f *Fibonacci) OnCandle(df *model.Dataframe, broker service.Broker) {
 	if f.traded == nil {
 		f.traded = make(map[string]time.Time)
 	}
-	traded := f.traded[df.Pair].Equal(legStart)
+	traded := f.traded[df.Pair].Equal(legStart) || f.lastBuy[df.Pair].After(legStart)
 	f.mu.Unlock()
 	if traded {
 		return
@@ -253,7 +265,8 @@ func (f *Fibonacci) OnCandle(df *model.Dataframe, broker service.Broker) {
 		return
 	}
 	// Position includes the asset locked by an open OCO: one trade at a time.
-	if assetPosition*closePrice >= fibMinOrder || quotePosition < fibMinOrder {
+	minOrder := minOrderQuote(df.Pair)
+	if assetPosition*closePrice >= minOrder || quotePosition < minOrder {
 		return
 	}
 

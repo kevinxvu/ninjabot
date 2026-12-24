@@ -597,8 +597,11 @@ func (b *Binance) CandlesByPeriod(ctx context.Context, pair, period string,
 		return nil, err
 	}
 
+	now := time.Now().UnixMilli()
 	for _, d := range data {
 		candle := CandleFromKline(pair, *d)
+		// The period may include the candle that is still forming.
+		candle.Complete = d.CloseTime < now
 
 		if b.HeikinAshi {
 			candle = candle.ToHeikinAshi(ha)

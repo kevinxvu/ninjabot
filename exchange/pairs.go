@@ -34,6 +34,18 @@ func SplitAssetQuote(pair string) (asset string, quote string) {
 	return data.Asset, data.Quote
 }
 
+// MinOrderValue returns the smallest order value worth placing in a quote asset,
+// roughly 10 dollars like Binance's minimum notional.
+func MinOrderValue(quote string) float64 {
+	switch quote {
+	case "BTC":
+		return 0.0001
+	case "ETH":
+		return 0.005
+	}
+	return 10
+}
+
 // AvailablePairs returns a list of all available trading pairs
 func AvailablePairs() []string {
 	pairs := make([]string, 0, len(pairAssetQuoteMap))

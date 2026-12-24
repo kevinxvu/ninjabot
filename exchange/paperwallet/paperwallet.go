@@ -1,6 +1,7 @@
 package paperwallet
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -49,6 +50,7 @@ type PaperWallet struct {
 	ordersByID    map[int64]int        // exchange ID -> index in orders
 	pendingOrders map[string][]int     // pair -> order indices for fast lookup
 	locks         map[int64]*orderLock // order or OCO group ID -> reserved funds
+	restored      map[int64]bool       // exchange IDs of orders from a previous run
 	assets        map[string]*assetInfo
 	avgShortPrice map[string]float64
 	avgLongPrice  map[string]float64
@@ -94,6 +96,16 @@ func WithPaperFee(maker, taker float64) PaperWalletOption {
 	}
 }
 
+// WithRestoredOrders continues the orders of a previous run: open orders reserve
+// their funds and wait for a fill again, and filled ones restore the average
+// entry price. It does not change the balances, so set those of the end of that
+// run with WithPaperAsset before this option.
+func WithRestoredOrders(orders []model.Order) PaperWalletOption {
+	return func(wallet *PaperWallet) {
+		wallet.restoreOrders(orders)
+	}
+}
+
 func WithDataFeed(feeder service.Feeder) PaperWalletOption {
 	return func(wallet *PaperWallet) {
 		wallet.feeder = feeder
@@ -108,6 +120,7 @@ func NewPaperWallet(ctx context.Context, baseCoin string, options ...PaperWallet
 		ordersByID:    make(map[int64]int),
 		pendingOrders: make(map[string][]int),
 		locks:         make(map[int64]*orderLock),
+		restored:      make(map[int64]bool),
 		assets:        make(map[string]*assetInfo),
 		firstCandle:   make(map[string]model.Candle),
 		lastCandle:    make(map[string]model.Candle),
@@ -145,6 +158,56 @@ func NewPaperWallet(ctx context.Context, baseCoin string, options ...PaperWallet
 	}
 
 	return &wallet
+}
+
+func (p *PaperWallet) restoreOrders(orders []model.Order) {
+	orders = slices.Clone(orders)
+	slices.SortStableFunc(orders, func(a, b model.Order) int {
+		if c := a.UpdatedAt.Compare(b.UpdatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	held := make(map[string]float64)
+	pending := make(map[int64][]model.Order)
+	keys := make([]int64, 0)
+	for _, order := range orders {
+		// New orders must not reuse the ID of a restored one.
+		p.counter = max(p.counter, order.ExchangeID, lockKey(order))
+
+		switch order.Status {
+		case model.OrderStatusTypeFilled:
+			quantity := held[order.Pair]
+			if order.Side == model.SideTypeBuy {
+				p.avgLongPrice[order.Pair] = (p.avgLongPrice[order.Pair]*quantity + order.Price*order.Quantity) /
+					(quantity + order.Quantity)
+				held[order.Pair] = quantity + order.NetQuantity()
+				continue
+			}
+			held[order.Pair] = quantity - order.Quantity
+			if held[order.Pair] <= order.Quantity*quantityDust {
+				held[order.Pair], p.avgLongPrice[order.Pair] = 0, 0
+			}
+		case model.OrderStatusTypeNew:
+			key := lockKey(order)
+			if pending[key] == nil {
+				keys = append(keys, key)
+			}
+			pending[key] = append(pending[key], order)
+		}
+	}
+
+	for _, key := range keys {
+		legs := pending[key]
+		price := 0.0
+		for _, leg := range legs {
+			price = max(price, leg.Price)
+			p.addOrder(leg)
+			p.restored[leg.ExchangeID] = true
+		}
+		p.reserve(key, legs[0].Side, legs[0].Pair, legs[0].Quantity, price)
+	}
 }
 
 func (p *PaperWallet) ID() int64 {
@@ -539,6 +602,12 @@ func (p *PaperWallet) OnCandle(candle model.Candle) {
 		order := p.orders[i]
 		if order.Status != model.OrderStatusTypeNew {
 			completedIndices = append(completedIndices, i)
+			continue
+		}
+
+		// A resumed bot first replays recent history, which must not fill an
+		// order placed after it.
+		if p.restored[order.ExchangeID] && !candle.Time.After(order.CreatedAt) {
 			continue
 		}
 

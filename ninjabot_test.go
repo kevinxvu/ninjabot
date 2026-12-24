@@ -12,6 +12,7 @@ import (
 
 	exfeed "github.com/rodrigo-brito/ninjabot/exchange/feed"
 	expaperwallet "github.com/rodrigo-brito/ninjabot/exchange/paperwallet"
+	"github.com/rodrigo-brito/ninjabot/model"
 	"github.com/rodrigo-brito/ninjabot/service"
 	storagebuntdb "github.com/rodrigo-brito/ninjabot/storage/buntdb"
 )
@@ -114,4 +115,28 @@ func TestMarketOrder(t *testing.T) {
 	require.Len(t, results.Lose(), 9)
 
 	bot.Summary()
+}
+
+type fakeNotifier struct{ orders chan model.Order }
+
+func (n fakeNotifier) Notify(string)             {}
+func (n fakeNotifier) OnError(error)             {}
+func (n fakeNotifier) OnOrder(order model.Order) { n.orders <- order }
+
+func TestWithNotifier(t *testing.T) {
+	ctx := context.Background()
+	storage, err := storagebuntdb.FromMemory()
+	require.NoError(t, err)
+	wallet := expaperwallet.NewPaperWallet(ctx, "USDT", expaperwallet.WithPaperAsset("USDT", 1000))
+	wallet.OnCandle(model.Candle{Pair: "BTCUSDT", Close: 100})
+
+	notifier := fakeNotifier{orders: make(chan model.Order, 1)}
+	bot, err := NewBot(ctx, Settings{Pairs: []string{"BTCUSDT"}}, wallet, new(fakeStrategy),
+		WithStorage(storage), WithNotifier(notifier))
+	require.NoError(t, err)
+
+	bot.orderFeed.Start()
+	_, err = bot.Controller().CreateOrderMarket(SideTypeBuy, "BTCUSDT", 1)
+	require.NoError(t, err)
+	require.Equal(t, "BTCUSDT", (<-notifier.orders).Pair)
 }

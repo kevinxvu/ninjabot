@@ -299,3 +299,40 @@ func TestController_RestorePositions(t *testing.T) {
 		})
 	}
 }
+
+func TestController_StopRejectsNewOrders(t *testing.T) {
+	storage, err := storagebuntdb.FromMemory()
+	require.NoError(t, err)
+	ctx := context.Background()
+	wallet := expaperwallet.NewPaperWallet(ctx, "USDT",
+		expaperwallet.WithPaperAsset("USDT", 3000), expaperwallet.WithPaperAsset("BTC", 1))
+	controller := NewController(ctx, wallet, storage, NewOrderFeed())
+	defer controller.Stop()
+	wallet.OnCandle(model.Candle{Pair: "BTCUSDT", High: 1000, Low: 1000, Close: 1000})
+
+	// A controller that was never started accepts orders.
+	_, err = controller.CreateOrderMarket(model.SideTypeBuy, "BTCUSDT", 0.1)
+	require.NoError(t, err)
+
+	controller.Start()
+	pending, err := controller.CreateOrderLimit(model.SideTypeBuy, "BTCUSDT", 0.1, 900)
+	require.NoError(t, err)
+	controller.Stop()
+
+	_, err = controller.CreateOrderMarket(model.SideTypeBuy, "BTCUSDT", 0.1)
+	require.ErrorIs(t, err, ErrBotStopped)
+	_, err = controller.CreateOrderMarketQuote(model.SideTypeBuy, "BTCUSDT", 100)
+	require.ErrorIs(t, err, ErrBotStopped)
+	_, err = controller.CreateOrderLimit(model.SideTypeSell, "BTCUSDT", 0.1, 1100)
+	require.ErrorIs(t, err, ErrBotStopped)
+	_, err = controller.CreateOrderStop("BTCUSDT", 0.1, 800)
+	require.ErrorIs(t, err, ErrBotStopped)
+	_, err = controller.CreateOrderOCO(model.SideTypeSell, "BTCUSDT", 0.1, 1100, 900, 890)
+	require.ErrorIs(t, err, ErrBotStopped)
+
+	require.NoError(t, controller.Cancel(pending), "open orders can still be canceled")
+
+	controller.Start()
+	_, err = controller.CreateOrderMarket(model.SideTypeBuy, "BTCUSDT", 0.1)
+	require.NoError(t, err)
+}

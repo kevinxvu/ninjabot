@@ -165,6 +165,8 @@ Backtest details that matter for correctness:
 - Fees: `fee_pct` (percent, default 0.1) is charged by `PaperWallet` (`WithPaperFee`) on every fill. As on Binance spot, a buy pays it from the asset it receives, so strategies must sell `order.NetQuantity()`, not `Quantity`. `order.Controller` profits are net of fees, so realized profits plus open positions add up to the wallet's gain. Realtime sessions charge no fee.
 - The wallet holds the pairs' quote asset (e.g. BTC for ETHBTC): all pairs of a run must share it, and every amount of the summary (`base_coin`) is in it. `initial_capital` must be at least 10 units, the smallest order the strategies place.
 - When one candle reaches both legs of an OCO, `PaperWallet` fills the stop-loss (the order inside a candle is unknown), unless the candle opened at or above the take profit.
+- `PaperWallet` reserves a pending order's funds once per order (or OCO group) in `locks`; `release` gives them back on fill or cancel, then `settle` applies the fill. A short is a negative asset balance with its collateral taken from the quote. Limit orders fill when the candle's high/low reaches them, and `Order.Price` is the executed price, also for stops.
+- After `Controller.Stop` (Telegram `/stop`) every new order fails with `order.ErrBotStopped`, protective stops included; `Cancel` still works.
 - `order.Feed` delivers orders in publish order; `Run` drains it before a backtest returns. Never publish from a goroutine, or a late NEW overwrites a FILLED.
 
 Because the chart and summary are global server state, only the latest backtest is viewable.

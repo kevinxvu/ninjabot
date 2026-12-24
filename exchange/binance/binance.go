@@ -446,6 +446,8 @@ func (b *Binance) Order(pair string, id int64) (model.Order, error) {
 	return newOrder(order), nil
 }
 
+// newOrder maps an exchange order. It keeps the stop price and the OCO group, so
+// refreshing a stored order does not erase them.
 func newOrder(order *gobinance.Order) model.Order {
 	var price float64
 	cost, _ := strconv.ParseFloat(order.CummulativeQuoteQuantity, 64)
@@ -457,7 +459,7 @@ func newOrder(order *gobinance.Order) model.Order {
 		quantity, _ = strconv.ParseFloat(order.OrigQuantity, 64)
 	}
 
-	return model.Order{
+	result := model.Order{
 		ExchangeID: order.OrderID,
 		Pair:       order.Symbol,
 		CreatedAt:  time.Unix(0, order.Time*int64(time.Millisecond)),
@@ -467,7 +469,22 @@ func newOrder(order *gobinance.Order) model.Order {
 		Status:     model.OrderStatusType(order.Status),
 		Price:      price,
 		Quantity:   quantity,
+		Stop:       parseStop(order.StopPrice),
 	}
+	if order.OrderListId > 0 { // -1 outside an OCO
+		groupID := order.OrderListId
+		result.GroupID = &groupID
+	}
+	return result
+}
+
+// parseStop returns the stop price of an exchange order, nil when it has none.
+func parseStop(value string) *float64 {
+	stop, err := strconv.ParseFloat(value, 64)
+	if err != nil || stop <= 0 {
+		return nil
+	}
+	return &stop
 }
 
 func (b *Binance) Account() (model.Account, error) {

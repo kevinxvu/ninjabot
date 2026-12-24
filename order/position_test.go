@@ -91,3 +91,23 @@ func TestController_ProfitMatchesWalletWithFees(t *testing.T) {
 	// 0.2% taker on both buys and the stop, 0.1% maker on the take profit.
 	require.InDelta(t, 8+6.24+39.92*110*0.001+29.94*98*0.002, wallet.FeesPaid(), 1e-6)
 }
+
+// Live exchanges may report a filled stop order without its stop price.
+func TestPosition_StopFillWithoutStopPrice(t *testing.T) {
+	position := Position{Side: model.SideTypeBuy, AvgPrice: 100, Quantity: 1}
+	result, finished := position.Update(&model.Order{
+		Side: model.SideTypeSell, Type: model.OrderTypeStopLossLimit, Price: 90, Quantity: 1,
+	})
+	require.True(t, finished)
+	require.InDelta(t, -10, result.ProfitValue, 1e-9)
+}
+
+func TestSummary_String(t *testing.T) {
+	report := summary{
+		Pair:    "BTCUSDT",
+		WinLong: []float64{1, 1}, WinLongPercent: []float64{0.1, 0.1},
+		LoseLong: []float64{-1}, LoseLongPercent: []float64{-0.05},
+	}
+	require.Regexp(t, `Payoff\s+\|\s+2\.000`, report.String())
+	require.Regexp(t, `Pr\.Fact\s+\|\s+4\.000`, report.String())
+}
